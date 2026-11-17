@@ -149,6 +149,8 @@ pub struct Target {
     pub vcpkg: Option<(String, Option<Vec<String>>)>,
     /// For External targets: the installed CMake package it is (`cmake = "..."`), for `anvil install`'s CMake files.
     pub cmake_package: Option<crate::vcpkg_tree::CmakePackage>,
+    /// For External targets: the programs a `find` dependency has (protoc), by name, for `{program:<dep>/<name>}`.
+    pub programs: Vec<(String, PathBuf)>,
     /// For External targets: it links static libraries that may hold C++ code, so its users link as C++.
     pub cxx_libraries: bool,
     /// For External targets: the lowest C++ and C standards its users compile with (a CMake package's cxx_std_17), as
@@ -419,6 +421,7 @@ impl Target {
             exit_code: None,
             vcpkg: None,
             cmake_package: None,
+            programs: Vec::new(),
             cxx_libraries: false,
             required_std: None,
             required_c_std: None,

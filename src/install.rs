@@ -1011,8 +1011,13 @@ impl Export {
                         }
                     }
 
-                    // pkg-config gets the files, and the include folders and definitions of public ones
-                    for lib in &dependency.libs {
+                    // pkg-config gets a find module package's module (Requires: libssl), else the files, and the include
+                    // folders and definitions of public ones
+                    let modules = pkg_config_modules_of(dependency);
+                    for module in modules.iter().flatten() {
+                        push_once(&mut pkg_config.requires, module.to_string());
+                    }
+                    for lib in dependency.libs.iter().filter(|_| modules.is_none()) {
                         push_once(&mut pkg_config.libs, pkg_config_lib(lib));
                     }
                     if *public {
@@ -1146,6 +1151,7 @@ impl Export {
             ));
             for package in &self.dependencies {
                 let mode = if package.config { " CONFIG" } else { "" };
+                let version = package.version.as_ref().map(|version| format!(" {version}")).unwrap_or_default();
                 let mut arguments = String::new();
                 if !package.components.is_empty() {
                     arguments.push_str(&format!(" COMPONENTS {}", package.components.join(" ")));
@@ -1154,7 +1160,7 @@ impl Export {
                     arguments.push_str(&format!(" HINTS \"{}\"", cmake_escape(&slash(hint))));
                 }
                 text.push_str(&format!(
-                    "if(NOT _{project}_missing)\n  find_package({name}{mode} ${{_{project}_quiet}}{arguments})\n  if(NOT {name}_FOUND)\n    set(_{project}_missing {name})\n  endif()\nendif()\n",
+                    "if(NOT _{project}_missing)\n  find_package({name}{version}{mode} ${{_{project}_quiet}}{arguments})\n  if(NOT {name}_FOUND)\n    set(_{project}_missing {name})\n  endif()\nendif()\n",
                     name = package.name
                 ));
             }
@@ -1459,6 +1465,13 @@ fn by_configuration(property: &str, items: &[String], configuration: &str, other
     }
 
     combined
+}
+
+/// The pkg-config modules of a `find` dependency's package, when it has them and was not found through a CMake package.
+fn pkg_config_modules_of(dependency: &Target) -> Option<Vec<&'static str>> {
+    let package = dependency.cmake_package.as_ref().filter(|package| !package.config)?;
+    let module = crate::find_module::module_package(&package.name)?;
+    module.pkg_config_modules(&package.targets)
 }
 
 /// A built-in system dependency (`openmp = "system"`, `threads`, `opengl`, `vulkan`) as CMake's find module and the

@@ -47,6 +47,10 @@ const PLACEHOLDERS: &[(&str, &str)] = &[
     ("lib-filename:", "The file name of what programs link to use a target."),
     ("pdb:", "The MSVC debug information beside a target's file."),
     (
+        "program:",
+        "A program a `find` dependency has: {program:protobuf/protoc}, {program:python/python}.",
+    ),
+    (
         "hash:",
         "16 hex digits that change when the listed files, `compiler` or `flags` do (in defines and flags).",
     ),

@@ -2,7 +2,7 @@
 //! find_package(<name> CONFIG) finds them, then read with the reader vcpkg's packages go through (crate::vcpkg_tree):
 //! their imported targets, what those give their users, and their files for the build's configuration.
 
-use crate::find_module::{self, CxxAbi, Search};
+use crate::find_module::{self, Components, CxxAbi, ModulePackage, Search};
 use crate::platform::{Cpu, Os, Platform};
 use crate::profile::Profile;
 use crate::toolchain::Toolchain;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 // Bump when what a cache entry holds, or how it is read, changes
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 // Namespaces of the targets CMake's own find modules define, which Anvil has built in (crate::vcpkg_tree::module_target)
 const FIND_MODULE_NAMESPACES: &[&str] = &["Threads", "OpenMP", "OpenGL", "Vulkan"];
@@ -53,19 +53,52 @@ pub struct Found {
 /// their users for this toolchain and profile. With a `cache_folder`, the result is kept there and given again while
 /// nothing it came from changed: the files read, the folders searched, the environment variables asked for, Anvil.
 pub fn find(request: &Request, toolchain: &Toolchain, profile: &Profile, cache_folder: Option<&Path>, reads: &Reads) -> Result<Found> {
+    let search = |session: &Session, build: BuildContext, debug: bool| find_in(request, toolchain, profile, build, debug, session);
+
+    cached("cmake", request, toolchain, profile, cache_folder, reads, search)
+}
+
+/// Finds the package of `[deps] x = { find = "<Module>" }` as CMake's find module would (its CMake package first
+/// when the module tries one), and reads what the targets of its components give their users. With
+/// `static_libraries`, static libraries before shared ones. Cached as `find` is.
+pub fn find_module(
+    request: &Request,
+    static_libraries: bool,
+    toolchain: &Toolchain,
+    profile: &Profile,
+    cache_folder: Option<&Path>,
+    reads: &Reads,
+) -> Result<Found> {
+    let kind = if static_libraries { "find-static" } else { "find" };
+    let search =
+        |session: &Session, build: BuildContext, debug: bool| find_module_in(request, static_libraries, toolchain, profile, build, debug, session);
+
+    cached(kind, request, toolchain, profile, cache_folder, reads, search)
+}
+
+/// A search's result: an earlier run's while nothing it came from changed, else the search's, kept for the next run.
+fn cached(
+    kind: &str,
+    request: &Request,
+    toolchain: &Toolchain,
+    profile: &Profile,
+    cache_folder: Option<&Path>,
+    reads: &Reads,
+    search: impl FnOnce(&Session, BuildContext, bool) -> Result<(Found, bool)>,
+) -> Result<Found> {
     let build = BuildContext::new(toolchain, profile);
     let debug = vcpkg_tree::uses_debug_libraries(toolchain, profile);
 
     // An earlier run's result, while still valid
-    let key = cache_key(request, toolchain, &build, debug);
-    let cache_file = cache_folder.map(|folder| folder.join(format!("cmake-{:016x}.json", util::hash_bytes(key.as_bytes()))));
+    let key = cache_key(kind, request, toolchain, &build, debug);
+    let cache_file = cache_folder.map(|folder| folder.join(format!("{kind}-{:016x}.json", util::hash_bytes(key.as_bytes()))));
     if let Some(found) = cache_file.as_deref().and_then(|file| load_cached(file, &key)) {
         return Ok(found);
     }
 
     let session = Session::new(reads);
     session.variable("VULKAN_SDK");
-    let (found, cacheable) = find_in(request, toolchain, profile, build, debug, &session)?;
+    let (found, cacheable) = search(&session, build, debug)?;
 
     // A cache that cannot be written only costs the next run the search
     if let (Some(file), true) = (cache_file, cacheable) {
@@ -133,6 +166,7 @@ fn find_in(
             targets: wanted,
             components: request.components.to_vec(),
             hint: Some(package.folder.clone()),
+            version: None,
         },
         usage,
     };
@@ -171,16 +205,524 @@ fn check_abi(dependency: &str, libraries: &[PathBuf], toolchain: &Toolchain, ses
     Ok(())
 }
 
+/// Where a find module package is looked for, in order: an install prefix, with the variable or list it came from and
+/// whether its libraries link by name (an SDK's), or the point pkg-config is asked.
+enum ModulePlace {
+    Prefix { path: PathBuf, origin: String, by_name: bool },
+    PkgConfig,
+}
+
+/// `find_module` without the cache: the result, and whether a cache entry can stand for it (not pkg-config's, which
+/// reads files Anvil does not know of).
+fn find_module_in(
+    request: &Request,
+    static_libraries: bool,
+    toolchain: &Toolchain,
+    profile: &Profile,
+    build: BuildContext,
+    debug: bool,
+    session: &Session,
+) -> Result<(Found, bool)> {
+    let dependency = request.dependency;
+    let platform = &toolchain.platform;
+    let Some(module) = find_module::module_package(request.package) else {
+        bail!("dependency `{dependency}`: Anvil has no find module `{}`", request.package);
+    };
+    let wanted = module
+        .targets(request.components)
+        .map_err(|message| anyhow!("dependency `{dependency}`: {message}"))?;
+    let wanted_version = match request.version {
+        Some(text) => match parse_version(text) {
+            Some(version) => Some(version),
+            None => bail!("dependency `{dependency}`: version = \"{text}\" is not a version; write numbers such as \"1.2\""),
+        },
+        None => None,
+    };
+
+    // Python: what its interpreter says
+    if matches!(module.components, Components::Python) {
+        let search = module_search(Vec::new(), static_libraries, toolchain, profile, debug, session);
+        let usage = find_module::python(request, &wanted, wanted_version.as_deref(), &search)
+            .map_err(|message| anyhow!("dependency `{dependency}`: {message}"))?;
+
+        // As FindPython names its targets: Python3::Python for the embedding library, Python3::Module for modules'
+        let namespace = ["Python3", "Python2"]
+            .into_iter()
+            .find(|name| name.eq_ignore_ascii_case(request.package))
+            .unwrap_or("Python");
+        let targets: Vec<String> = wanted
+            .iter()
+            .map(|target| match target.rsplit("::").next().unwrap_or_default() {
+                "Development" | "Development.Embed" => format!("{namespace}::Python"),
+                "Development.Module" => format!("{namespace}::Module"),
+                other => format!("{namespace}::{other}"),
+            })
+            .collect();
+        let mut found = module_found(module, request, &targets, usage);
+        found.package.name = namespace.to_string();
+        return Ok((found, true));
+    }
+
+    // The CMake package its module tries first, when it is there
+    let (programs, libraries): (Vec<String>, Vec<String>) = wanted.iter().cloned().partition(|target| is_program(module, target));
+    if let Some(config) = module.config {
+        let places = match request.prefixes.is_empty() {
+            true => default_places(config, platform, session),
+            false => request
+                .prefixes
+                .iter()
+                .map(|prefix| (Place::Prefix(prefix.clone()), "`prefix`".to_string()))
+                .collect(),
+        };
+        let reader = Reader::new(build.clone(), debug, platform.clone(), dependency, request.prefixes, session);
+        if reader.locate(config, &places, wanted_version.as_deref()).is_ok() {
+            let config_request = Request {
+                package: config,
+                components: &[],
+                targets: Some(&libraries),
+                ..*request
+            };
+            let (mut found, cacheable) = find_in(&config_request, toolchain, profile, build, debug, session)?;
+            let near = found.package.hint.clone();
+            found.usage.programs =
+                find_programs(module, &programs, near.as_deref(), session).map_err(|message| anyhow!("dependency `{dependency}`: {message}"))?;
+            return Ok((found, cacheable));
+        }
+    }
+
+    // Its files, prefix by prefix (pkg-config between the user's and the system's)
+    let places = module_places(module, request, platform, session);
+    let prefixes: Vec<PathBuf> = places
+        .iter()
+        .filter_map(|place| match place {
+            ModulePlace::Prefix { path, .. } => Some(path.clone()),
+            ModulePlace::PkgConfig => None,
+        })
+        .collect();
+    let mut rejected = Vec::new();
+    let mut pkg_config_note = None;
+    for place in &places {
+        let (path, by_name) = match place {
+            ModulePlace::Prefix { path, by_name, .. } => (path, *by_name),
+            // Not for MSVC's ABI: the pkg-config on such machines describes MinGW's libraries
+            ModulePlace::PkgConfig if toolchain.is_msvc_abi() => continue,
+            ModulePlace::PkgConfig => {
+                match pkg_config_module(module, &libraries, wanted_version.as_deref(), platform, session) {
+                    Ok(mut usage) => {
+                        usage.programs =
+                            find_programs(module, &programs, None, session).map_err(|message| anyhow!("dependency `{dependency}`: {message}"))?;
+                        return Ok((module_found(module, request, &libraries, usage), false));
+                    }
+                    Err(note) => pkg_config_note = note,
+                }
+                continue;
+            }
+        };
+
+        // Its targets, of the version asked for, and its programs
+        let search = module_search(vec![path.clone()], static_libraries, toolchain, profile, debug, session);
+        let targets = match find_module::targets_in(module, &libraries, path, &search, by_name) {
+            Ok(targets) => targets,
+            Err(None) => continue,
+            Err(Some(reason)) => {
+                rejected.push(reason);
+                continue;
+            }
+        };
+        let mut includes: Vec<PathBuf> = targets
+            .iter()
+            .flat_map(|target| target.include_values.iter().map(PathBuf::from))
+            .collect();
+        includes.push(path.join("include"));
+        if let Some(reason) = version_rejection(module, &includes, wanted_version.as_deref(), path, session) {
+            rejected.push(reason);
+            continue;
+        }
+        let programs = match find_programs(module, &programs, Some(path), session) {
+            Ok(programs) => programs,
+            Err(reason) => {
+                rejected.push(reason);
+                continue;
+            }
+        };
+
+        // What its users get, the targets of other packages they link found from here, then the other places
+        let mut near: Vec<PathBuf> = vec![path.clone()];
+        near.extend(prefixes.iter().filter(|prefix| *prefix != path).cloned());
+        let mut reader = Reader::new(build.clone(), debug, platform.clone(), dependency, &near, session);
+        reader.targets = targets;
+        let mut usage = reader.usage(dependency, &libraries)?;
+        if platform.os == Os::Windows {
+            check_abi(dependency, &usage.libs, toolchain, session)?;
+        }
+        usage.programs = programs;
+
+        return Ok((module_found(module, request, &libraries, usage), true));
+    }
+
+    bail!(
+        "{}",
+        module_not_found_message(module, request, &libraries, &places, &rejected, pkg_config_note.as_deref())
+    )
+}
+
+/// The search for a find module's files in `prefixes`, for this build.
+fn module_search<'a>(
+    prefixes: Vec<PathBuf>,
+    static_libraries: bool,
+    toolchain: &Toolchain,
+    profile: &Profile,
+    debug: bool,
+    session: &'a Session<'a>,
+) -> Search<'a> {
+    Search {
+        session,
+        prefixes,
+        os: toolchain.platform.os,
+        msvc_abi: toolchain.is_msvc_abi(),
+        debug,
+        architecture: library_architecture(&toolchain.platform),
+        pointer_size: pointer_size(toolchain.platform.cpu),
+        static_libraries,
+        static_runtime: profile.static_runtime,
+    }
+}
+
+/// A found find module package: how CMake users find it again, and what its users get.
+fn module_found(module: &ModulePackage, request: &Request, targets: &[String], usage: Usage) -> Found {
+    Found {
+        package: CmakePackage {
+            name: module.name.to_string(),
+            config: false,
+            targets: targets.to_vec(),
+            components: request.components.to_vec(),
+            hint: None,
+            version: request.version.map(String::from),
+        },
+        usage,
+    }
+}
+
+/// Whether a target of the package is one of its programs (protobuf::protoc).
+fn is_program(module: &ModulePackage, target: &str) -> bool {
+    let short = target.rsplit("::").next().unwrap_or(target);
+    module.programs.iter().any(|(component, _)| *component == short)
+}
+
+/// The programs of these targets: in the bin/ (or vcpkg's tools/<port>/) folder of `near` or a folder above it, else
+/// on PATH; the message naming one that is nowhere.
+fn find_programs(
+    module: &ModulePackage,
+    targets: &[String],
+    near: Option<&Path>,
+    session: &Session,
+) -> std::result::Result<Vec<(String, PathBuf)>, String> {
+    let mut programs = Vec::new();
+
+    for target in targets {
+        let short = target.rsplit("::").next().unwrap_or(target);
+        let Some((name, file)) = module.programs.iter().find(|(component, _)| *component == short) else {
+            continue;
+        };
+        let file_name = if cfg!(windows) { format!("{file}.exe") } else { file.to_string() };
+        let mut folders = Vec::new();
+        for folder in near.into_iter().flat_map(|near| near.ancestors().take(5)) {
+            folders.push(folder.join("bin"));
+            folders.extend(module.vcpkg.map(|port| folder.join("tools").join(port)));
+        }
+        let found = folders
+            .iter()
+            .map(|folder| folder.join(&file_name))
+            .find(|candidate| session.is_file(candidate))
+            .or_else(|| session.variable("PATH").and_then(|_| util::which(file)));
+        match found {
+            Some(program) => {
+                session.watch(&program);
+                programs.push((name.to_string(), program));
+            }
+            None => {
+                let beside = near.map(|near| format!("near {} or ", slash(near))).unwrap_or_default();
+                return Err(format!("{} has no {file} {beside}on PATH (its component `{name}`)", module.name));
+            }
+        }
+    }
+
+    Ok(programs)
+}
+
+/// Why the package's headers in `includes` do not answer a request for `wanted` (None when they do, or when no
+/// version was asked for): an older version, or one its headers do not say.
+fn version_rejection(module: &ModulePackage, includes: &[PathBuf], wanted: Option<&[u64]>, prefix: &Path, session: &Session) -> Option<String> {
+    let wanted = wanted?;
+    let wanted_text: Vec<String> = wanted.iter().map(u64::to_string).collect();
+    let wanted_text = wanted_text.join(".");
+
+    match find_module::read_version(module, includes, session) {
+        Some(version) if compatible(&version, wanted, Compatibility::AnyNewer) => None,
+        Some(version) => Some(format!(
+            "{} {version} in {}, and {wanted_text} or newer was asked for",
+            module.name,
+            slash(prefix)
+        )),
+        None => Some(format!(
+            "{} in {}, whose version its headers do not say, and {wanted_text} was asked for",
+            module.name,
+            slash(prefix)
+        )),
+    }
+}
+
+/// The places a find module package is looked for: `prefix` alone when given; else `<Pkg>_ROOT`, the module's own
+/// variables (OPENSSL_ROOT_DIR) and CMAKE_PREFIX_PATH, the prefixes of PATH's folders, pkg-config, then the system's
+/// (Homebrew's keg-only formulas and the macOS SDK on macOS, the installers' folders on Windows).
+fn module_places(module: &ModulePackage, request: &Request, platform: &Platform, session: &Session) -> Vec<ModulePlace> {
+    let prefix = |path: PathBuf, origin: &str, by_name: bool| ModulePlace::Prefix {
+        path,
+        origin: origin.to_string(),
+        by_name,
+    };
+    if !request.prefixes.is_empty() {
+        return request.prefixes.iter().map(|path| prefix(path.clone(), "`prefix`", false)).collect();
+    }
+    let mut places = Vec::new();
+
+    // The user's
+    let mut variables = vec![format!("{}_ROOT", module.name), format!("{}_ROOT", module.name.to_uppercase())];
+    variables.extend(module.hints.iter().map(|hint| hint.to_string()));
+    variables.push("CMAKE_PREFIX_PATH".to_string());
+    variables.dedup();
+    for variable in &variables {
+        places.extend(listed_folders(session, variable).into_iter().map(|path| prefix(path, variable, false)));
+    }
+
+    // PATH's, then pkg-config's
+    places.extend(path_prefixes(session).into_iter().map(|path| prefix(path, "PATH", false)));
+    places.push(ModulePlace::PkgConfig);
+
+    // The system's
+    match platform.os {
+        Os::Linux => places.extend(["/usr/local", "/usr"].map(|path| prefix(PathBuf::from(path), "system", false))),
+        Os::Macos => {
+            places.extend(["/opt/homebrew", "/usr/local"].map(|path| prefix(PathBuf::from(path), "system", false)));
+            let sdks = [
+                session.variable("SDKROOT").unwrap_or_default(),
+                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk".to_string(),
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk".to_string(),
+            ];
+            if let Some(sdk) = sdks
+                .iter()
+                .filter(|sdk| !sdk.is_empty())
+                .map(PathBuf::from)
+                .find(|sdk| session.is_folder(sdk))
+            {
+                places.push(prefix(sdk.join("usr"), "the macOS SDK", true));
+            }
+            if module.name == "X11" {
+                places.push(prefix(PathBuf::from("/opt/X11"), "XQuartz", false));
+            }
+            let brews = [
+                session.variable("HOMEBREW_PREFIX").unwrap_or_default(),
+                "/opt/homebrew".to_string(),
+                "/usr/local".to_string(),
+            ];
+            for brew in brews.iter().filter(|brew| !brew.is_empty()) {
+                for formula in module.homebrew {
+                    places.push(prefix(Path::new(brew).join("opt").join(formula), "Homebrew", false));
+                }
+            }
+        }
+        Os::Windows => {
+            for folder in module.windows_prefixes.iter().map(PathBuf::from) {
+                // A folder of versions (C:/local/boost_1_86_0): the newest first
+                let lower = module.name.to_lowercase();
+                let mut versions: Vec<PathBuf> = session
+                    .entries(&folder)
+                    .iter()
+                    .filter(|entry| entry.folder && entry.name.to_lowercase().starts_with(&lower))
+                    .map(|entry| folder.join(&entry.name))
+                    .collect();
+                versions.sort();
+                places.push(prefix(folder, "system", false));
+                places.extend(versions.into_iter().rev().map(|path| prefix(path, "system", false)));
+            }
+        }
+    }
+
+    // Each once
+    let mut seen = HashSet::new();
+    places.retain(|place| match place {
+        ModulePlace::Prefix { path, .. } => seen.insert(util::path_key(path)),
+        ModulePlace::PkgConfig => true,
+    });
+
+    places
+}
+
+/// The package through pkg-config, when its targets have modules and pkg-config knows them: what `--cflags --libs`
+/// say (each `-l` library as its file in the `-L` folders, when there). Else a note for the not-found message.
+fn pkg_config_module(
+    module: &ModulePackage,
+    targets: &[String],
+    wanted: Option<&[u64]>,
+    platform: &Platform,
+    session: &Session,
+) -> std::result::Result<Usage, Option<String>> {
+    let Some(modules) = module.pkg_config_modules(targets) else {
+        return Err(None);
+    };
+    let Ok(program) = crate::project::pkg_config_program(platform) else {
+        return Err(Some(format!("pkg-config: not installed (it would look for {})", modules.join(", "))));
+    };
+    let output = std::process::Command::new(&program)
+        .args(["--cflags", "--libs"])
+        .args(&modules)
+        .output()
+        .map_err(|error| Some(format!("pkg-config: running {}: {error}", slash(&program))))?;
+    if !output.status.success() {
+        return Err(Some(format!("pkg-config: {} knows no {}", slash(&program), modules.join(", "))));
+    }
+
+    // Its flags
+    let mut usage = Usage::default();
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut names = Vec::new();
+    for word in util::split_command(&String::from_utf8_lossy(&output.stdout)) {
+        if let Some(folder) = word.strip_prefix("-I") {
+            usage.includes.push(PathBuf::from(folder));
+        } else if let Some(define) = word.strip_prefix("-D") {
+            usage.defines.push(define.to_string());
+        } else if let Some(folder) = word.strip_prefix("-L") {
+            folders.push(PathBuf::from(folder));
+        } else if let Some(name) = word.strip_prefix("-l") {
+            names.push(name.to_string());
+        } else if word == "-pthread" {
+            vcpkg_tree::push_new(&mut usage.flags, std::slice::from_ref(&word));
+            vcpkg_tree::push_new(&mut usage.link_flags, &[word]);
+        } else if word.starts_with("-Wl,") {
+            usage.link_flags.push(word);
+        } else {
+            usage.flags.push(word);
+        }
+    }
+    for name in names {
+        let file = folders
+            .iter()
+            .flat_map(|folder| {
+                [
+                    format!("lib{name}.so"),
+                    format!("lib{name}.dylib"),
+                    format!("lib{name}.dll.a"),
+                    format!("lib{name}.a"),
+                ]
+                .map(|file| folder.join(file))
+            })
+            .find(|file| file.is_file());
+        usage.libs.push(file.unwrap_or_else(|| PathBuf::from(name)));
+    }
+
+    // Its version, from its headers there or where the compiler looks anyway
+    let mut includes = usage.includes.clone();
+    includes.extend(IMPLICIT_INCLUDE_FOLDERS.iter().map(PathBuf::from));
+    if let Some(reason) = version_rejection(module, &includes, wanted, Path::new(&slash(&program)), session) {
+        return Err(Some(format!("pkg-config: {reason}")));
+    }
+    usage
+        .includes
+        .retain(|folder| !IMPLICIT_INCLUDE_FOLDERS.contains(&slash(folder).as_str()));
+
+    Ok(usage)
+}
+
+/// The find module package was not found: what Anvil looked for and where, what it found and turned down, and how
+/// to point it at the package.
+fn module_not_found_message(
+    module: &ModulePackage,
+    request: &Request,
+    targets: &[String],
+    places: &[ModulePlace],
+    rejected: &[String],
+    pkg_config_note: Option<&str>,
+) -> String {
+    let dependency = request.dependency;
+    let name = module.name;
+
+    // What
+    let wanted: Vec<String> = match module.components {
+        Components::Boost => vec!["boost/version.hpp".to_string()],
+        _ => targets
+            .iter()
+            .filter_map(|target| find_module::find_module(target).map(|found| format!("{} ({target})", found.wanted())))
+            .collect(),
+    };
+    let mut message = format!("dependency `{dependency}`: {name} not found: Anvil looked for {}", wanted.join("; "));
+
+    // Where: the user's places said missing, the others only when they are there
+    let mut looked: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for place in places {
+        let (origin, text) = match place {
+            ModulePlace::PkgConfig => match pkg_config_note {
+                Some(note) => ("pkg-config".to_string(), note.trim_start_matches("pkg-config: ").to_string()),
+                None => continue,
+            },
+            ModulePlace::Prefix { path, origin, .. } => {
+                // The user's places, said missing; of the others, those that hold headers
+                let user_given = !matches!(origin.as_str(), "PATH" | "system" | "Homebrew" | "the macOS SDK" | "XQuartz");
+                let exists = path.is_dir();
+                let relevant = user_given || path.join("include").is_dir();
+                if !seen.insert(canonical_key(path)) || !relevant {
+                    continue;
+                }
+                match exists {
+                    true => (origin.clone(), slash(path)),
+                    false => (origin.clone(), format!("{} (not there)", slash(path))),
+                }
+            }
+        };
+        match looked.last_mut().filter(|(last_origin, _)| *last_origin == origin) {
+            Some((_, paths)) => paths.push_str(&format!(", {text}")),
+            None => looked.push((origin, text)),
+        }
+    }
+    let looked: Vec<String> = looked.iter().map(|(origin, paths)| format!("{origin}: {paths}")).collect();
+    match looked.is_empty() {
+        true => message.push_str(" in the prefixes of PATH's folders and the system's, none of which has an include/ folder"),
+        false => message.push_str(&format!(" in {}", looked.join("; "))),
+    }
+
+    // Found, but not suitable
+    for rejection in rejected {
+        message.push_str(&format!("\n  found {rejection}"));
+    }
+
+    // How to point at it, and the other ways to have it
+    let mut variables = vec![format!("{name}_ROOT")];
+    variables.extend(module.hints.iter().map(|hint| hint.to_string()));
+    message.push_str(&format!(
+        "\nhint: point at its install folder (the one holding include/ and lib/): `{dependency} = {{ find = \"{name}\", prefix = \"...\" }}` in \
+         [deps], or the environment variable {}",
+        variables.join(" or ")
+    ));
+    if let Some(port) = module.vcpkg {
+        message.push_str(&format!("; or take it from vcpkg: `{dependency} = {{ vcpkg = \"{port}\" }}`"));
+    }
+    if let Some(pkg_config) = module.pkg_config() {
+        message.push_str(&format!("; or install it where pkg-config finds it ({pkg_config}.pc on PKG_CONFIG_PATH)"));
+    }
+
+    message
+}
+
 /// What a cached result stands for: the request, the toolchain, the build its generator expressions are evaluated for
 /// and the configuration's libraries, and the Anvil that read it (a newer one may read packages differently).
-fn cache_key(request: &Request, toolchain: &Toolchain, build: &BuildContext, debug: bool) -> String {
+fn cache_key(kind: &str, request: &Request, toolchain: &Toolchain, build: &BuildContext, debug: bool) -> String {
     static EXECUTABLE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let executable = std::env::current_exe().unwrap_or_default();
         format!("{}:{:?}", slash(&executable), util::stamp(&executable))
     });
 
     format!(
-        "{CACHE_VERSION}|{}|{:016x}|{build:?}|{debug}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+        "{CACHE_VERSION}|{kind}|{}|{:016x}|{build:?}|{debug}|{}|{}|{:?}|{:?}|{:?}|{:?}",
         *EXECUTABLE,
         toolchain.identity(),
         request.dependency,
@@ -262,9 +804,9 @@ type FileText = (Stamp, Option<Arc<str>>);
 type Listing = (Option<i64>, Arc<[FolderEntry]>);
 
 /// One entry of a folder: its name, and whether it is a folder (links followed).
-struct FolderEntry {
-    name: String,
-    folder: bool,
+pub(crate) struct FolderEntry {
+    pub(crate) name: String,
+    pub(crate) folder: bool,
 }
 
 impl<'a> Session<'a> {
@@ -312,7 +854,7 @@ impl<'a> Session<'a> {
     }
 
     /// A folder's entries (none when it cannot be listed), listed once.
-    fn entries(&self, folder: &Path) -> Arc<[FolderEntry]> {
+    pub(crate) fn entries(&self, folder: &Path) -> Arc<[FolderEntry]> {
         let key = util::path_key(folder);
         let known = self.reads().listings.lock().unwrap().get(&key).cloned();
         let (time, entries) = known.unwrap_or_else(|| {
@@ -347,7 +889,7 @@ impl<'a> Session<'a> {
     }
 
     /// A file's text, read once.
-    fn text(&self, file: &Path) -> Option<Arc<str>> {
+    pub(crate) fn text(&self, file: &Path) -> Option<Arc<str>> {
         let key = util::path_key(file);
         let known = self.reads().texts.lock().unwrap().get(&key).cloned();
         let (stamp, text) = known.unwrap_or_else(|| {
@@ -655,6 +1197,8 @@ impl<'a> Reader<'a> {
             debug: self.debug,
             architecture: library_architecture(&self.platform),
             pointer_size: pointer_size(self.platform.cpu),
+            static_libraries: false,
+            static_runtime: false,
         };
         let target = match find_module::module_target(module, &search) {
             Some((target, note)) => {
@@ -1178,20 +1722,10 @@ fn pick_files<'a>(target: &'a ImportedTarget, configuration: &str, debug: bool, 
 /// Where CMake's search looks when `prefix` is not given: `<name>_DIR`, `<name>_ROOT`, `CMAKE_PREFIX_PATH`, the
 /// prefixes of the folders on PATH (bin/ and sbin/ stand for their parent), then the system's.
 fn default_places(name: &str, platform: &Platform, session: &Session) -> Vec<(Place, String)> {
-    let separator = if cfg!(windows) { ';' } else { ':' };
-    let list = |variable: &str| -> Vec<PathBuf> {
-        session
-            .variable(variable)
-            .unwrap_or_default()
-            .split(separator)
-            .filter(|entry| !entry.trim().is_empty())
-            .map(PathBuf::from)
-            .collect()
-    };
     let mut places = Vec::new();
 
     // The user's
-    for folder in list(&format!("{name}_DIR")) {
+    for folder in listed_folders(session, &format!("{name}_DIR")) {
         places.push((Place::Folder(folder), format!("{name}_DIR")));
     }
     let mut roots = vec![format!("{name}_ROOT")];
@@ -1199,22 +1733,13 @@ fn default_places(name: &str, platform: &Platform, session: &Session) -> Vec<(Pl
         roots.push(format!("{}_ROOT", name.to_uppercase()));
     }
     for variable in roots.iter().chain(&["CMAKE_PREFIX_PATH".to_string()]) {
-        for prefix in list(variable) {
+        for prefix in listed_folders(session, variable) {
             places.push((Place::Prefix(prefix), variable.clone()));
         }
     }
 
     // PATH's
-    for folder in session
-        .variable("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-    {
-        let last = folder.file_name().map(|last| last.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let prefix = match (last.as_str(), folder.parent()) {
-            ("bin" | "sbin", Some(parent)) => parent.to_path_buf(),
-            _ => folder,
-        };
+    for prefix in path_prefixes(session) {
         places.push((Place::Prefix(prefix), "PATH".to_string()));
     }
 
@@ -1242,6 +1767,37 @@ fn default_places(name: &str, platform: &Platform, session: &Session) -> Vec<(Pl
     });
 
     places
+}
+
+/// The prefixes of the folders on PATH: bin/ and sbin/ stand for their parent.
+fn path_prefixes(session: &Session) -> Vec<PathBuf> {
+    let folders = session
+        .variable("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+
+    folders
+        .into_iter()
+        .map(|folder| {
+            let last = folder.file_name().map(|last| last.to_string_lossy().to_lowercase()).unwrap_or_default();
+            match (last.as_str(), folder.parent()) {
+                ("bin" | "sbin", Some(parent)) => parent.to_path_buf(),
+                _ => folder,
+            }
+        })
+        .collect()
+}
+
+/// The folders an environment variable lists (`;`-separated on Windows, else `:`).
+fn listed_folders(session: &Session, variable: &str) -> Vec<PathBuf> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    session
+        .variable(variable)
+        .unwrap_or_default()
+        .split(separator)
+        .filter(|entry| !entry.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// The folders under `prefix` where find_package(CONFIG) looks for package `name`'s config file, in its order:
@@ -1600,13 +2156,10 @@ fn not_found_message(request: &Request, places: &[(Place, String)], rejected: &[
             "\nhint: Anvil has it built in, as CMake's module: `{} = \"system\"` in [deps]",
             namespace.to_lowercase()
         )),
-        (None, Some((_, pkg_config, port))) => {
-            let pkg_config = pkg_config.map(|module| format!("`{dependency} = {{ pkg-config = \"{module}\" }}`, or "));
-            message.push_str(&format!(
-                "\nhint: write {}`{dependency} = {{ vcpkg = \"{port}\" }}` in [deps]",
-                pkg_config.unwrap_or_default()
-            ));
-        }
+        (None, Some((module, _, port))) => message.push_str(&format!(
+            "\nhint: write `{dependency} = {{ find = \"{module}\" }}` in [deps] (Anvil looks for it as Find{module} does), or take it from vcpkg: \
+             `{dependency} = {{ vcpkg = \"{port}\" }}`"
+        )),
         (None, None) => message.push_str(&format!(
             "\nhint: point at its install folder (the one holding lib/cmake/{name} or {name}Config.cmake): \
              `{dependency} = {{ cmake = \"{name}\", prefix = \"...\" }}` in [deps], or the environment variable {name}_ROOT, or {name}_DIR \
@@ -2026,7 +2579,7 @@ mod tests {
         let message = not_found_message(&request("OpenSSL"), &places, &[]);
         assert!(message.contains("`OpenSSL` has no CMake config file"), "{message}");
         assert!(
-            message.contains("`x = { pkg-config = \"openssl\" }`, or `x = { vcpkg = \"openssl\" }`"),
+            message.contains("`x = { find = \"OpenSSL\" }` in [deps]") && message.contains("`x = { vcpkg = \"openssl\" }`"),
             "{message}"
         );
         assert!(

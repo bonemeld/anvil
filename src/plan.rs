@@ -539,9 +539,54 @@ fn source_kind(source: &Path, family: crate::toolchain::Family) -> Result<Source
     Ok(kind)
 }
 
-/// Replaces `{target:NAME}` (and the other placeholders of TARGET_PLACEHOLDERS) with each target's files.
+/// Each `{program:<dependency>/<name>}` in a text, as (placeholder, dependency, program).
+pub fn program_placeholders(text: &str) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    let mut rest = text;
+
+    while let Some(start) = rest.find("{program:") {
+        rest = &rest[start + "{program:".len()..];
+        let Some(end) = rest.find('}') else { break };
+        let (dependency, name) = rest[..end].split_once('/').unwrap_or((&rest[..end], ""));
+        found.push((format!("{{program:{}}}", &rest[..end]), dependency.to_string(), name.to_string()));
+        rest = &rest[end + 1..];
+    }
+
+    found
+}
+
+/// The program `{program:<dependency>/<name>}` names: one a `find` dependency found (protoc of `find = "Protobuf"`).
+pub fn dependency_program(model: &Model, dependency: &str, name: &str) -> Result<PathBuf> {
+    let Some(target) = model
+        .targets
+        .iter()
+        .find(|target| target.kind == Kind::External && target.name == dependency)
+    else {
+        bail!(
+            "{{program:{dependency}/{name}}}: no dependency `{dependency}` is used; declare it under [deps] (such as `{dependency} = {{ find = \"Protobuf\", \
+             components = [\"protoc\"] }}`) and list it in the target's `deps` or `needs`"
+        );
+    };
+    if let Some((_, program)) = target.programs.iter().find(|(program, _)| program == name) {
+        return Ok(program.clone());
+    }
+
+    let known: Vec<&str> = target.programs.iter().map(|(program, _)| program.as_str()).collect();
+    match known.is_empty() {
+        true => bail!(
+            "{{program:{dependency}/{name}}}: dependency `{dependency}` has no programs; a `find` dependency has them as components (`components = [\"protoc\"]`)"
+        ),
+        false => bail!("{{program:{dependency}/{name}}}: dependency `{dependency}` has no program `{name}`; it has {}", known.join(", ")),
+    }
+}
+
+/// Replaces `{target:NAME}` (and the other placeholders of TARGET_PLACEHOLDERS) with each target's files, and
+/// `{program:<dependency>/<name>}` with a dependency's program.
 pub fn substitute_targets(word: &str, model: &Model) -> Result<String> {
     let mut result = word.to_string();
+    for (placeholder, dependency, name) in program_placeholders(word) {
+        result = result.replace(&placeholder, &path_text(&dependency_program(model, &dependency, &name)?));
+    }
 
     for (kind, name) in target_placeholders(word) {
         let index = model.find_target(&name)?;
@@ -1759,6 +1804,9 @@ impl<'a> Planner<'a> {
                         word = word.replace("{input}", &path_text(first));
                     }
 
+                    for (_, dependency, name) in program_placeholders(&word) {
+                        extra_inputs.push(dependency_program(self.model, &dependency, &name)?);
+                    }
                     for (kind, name) in target_placeholders(&word) {
                         if let Some((program, action)) = self.host_tools.get(&name).filter(|_| kind == "target") {
                             after.push(*action);
@@ -1990,6 +2038,11 @@ impl<'a> Planner<'a> {
                 vec![value],
                 kind != "target-filename" && kind != "lib-filename",
             ));
+        }
+
+        for (placeholder, dependency, name) in program_placeholders(&line) {
+            let program = dependency_program(self.model, &dependency, &name)?;
+            values.push(ShellValue::new(&placeholder, vec![path_text(&program)], true));
         }
 
         Ok(fill_shell_line(&line, &values, cfg!(windows)))

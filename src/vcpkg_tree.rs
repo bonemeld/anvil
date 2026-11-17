@@ -59,7 +59,7 @@ pub(crate) struct ImportedTarget {
     /// INTERFACE_INCLUDE_DIRECTORIES (prefixes expanded) and INTERFACE_COMPILE_DEFINITIONS as written: evaluated per
     /// language, like compile options.
     pub(crate) include_values: Vec<String>,
-    define_values: Vec<String>,
+    pub(crate) define_values: Vec<String>,
     /// Targets its users link too (not those under $<LINK_ONLY:...>).
     pub(crate) links: Vec<String>,
     /// Everything its users link, $<LINK_ONLY:...> too: targets, system libraries and linker flags.
@@ -68,7 +68,7 @@ pub(crate) struct ImportedTarget {
     /// standards they ask for (cxx_std_17).
     compile_options: Vec<String>,
     compile_features: Vec<String>,
-    link_options: Vec<String>,
+    pub(crate) link_options: Vec<String>,
     /// Files its users' programs need beside them (LLVM's libomp.dll).
     pub(crate) runtime: Vec<PathBuf>,
     /// Its files per configuration (IMPORTED_LOCATION_<CONFIG>, IMPORTED_IMPLIB_<CONFIG>; "" for the unsuffixed ones).
@@ -254,6 +254,9 @@ pub struct Usage {
     /// years (2017).
     pub cxx_standard: Option<u32>,
     pub c_standard: Option<u32>,
+    /// Programs a `find` dependency has (protoc, python), by name, for `{program:<dep>/<name>}`.
+    #[serde(default)]
+    pub programs: Vec<(String, PathBuf)>,
 }
 
 /// How CMake users find and link an installed port: `find_package(<name> [CONFIG])`, then its targets.
@@ -266,6 +269,9 @@ pub struct CmakePackage {
     /// For a `cmake` dependency: the components it asks for, and the folder of the config file the build used.
     pub components: Vec<String>,
     pub hint: Option<PathBuf>,
+    /// For a `find` dependency: the version it asks for, which `find_dependency` asks for too.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// The build a package's generator expressions are evaluated for, in CMake's names (configuration, compiler and
@@ -1089,6 +1095,11 @@ pub fn system_dependency(name: &str, build: &BuildContext) -> Option<Usage> {
         _ => return None,
     };
 
+    Some(module_usage(modules, build))
+}
+
+/// What these targets of CMake's find modules give their users for `build` (Threads::Threads, OpenGL::GLU).
+pub fn module_usage(modules: &[&str], build: &BuildContext) -> Usage {
     let mut usage = Usage::default();
     let mut requirements = Requirements::default();
     for module in modules.iter().filter_map(|module_name| module_target(module_name, build)) {
@@ -1098,7 +1109,7 @@ pub fn system_dependency(name: &str, build: &BuildContext) -> Option<Usage> {
     }
     requirements.fill(&mut usage, build);
 
-    Some(usage)
+    usage
 }
 
 /// An imported target of a CMake find module, with what the module gives it for `build`: FindOpenMP's flag (cl's
@@ -1149,6 +1160,9 @@ pub(crate) fn module_target(name: &str, build: &BuildContext) -> Option<Imported
         "Threads::Threads" if build.os != Os::Windows => {
             target.compile_options.push("-pthread".into());
             target.link_options.push("-pthread".into());
+        }
+        "OpenGL::EGL" | "OpenGL::GLX" | "OpenGL::OpenGL" if build.os == Os::Linux => {
+            target.link_items.push(name.trim_start_matches("OpenGL::").into());
         }
         "OpenGL::GL" | "OpenGL::GLU" => {
             let library = match (build.os, name == "OpenGL::GL") {

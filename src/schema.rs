@@ -117,8 +117,8 @@ pub fn manifest_schema() -> Value {
         (
             "deps",
             map(
-                "Dependencies: `name = \"vcpkg\"`, `\"pkg-config\"`, `\"cmake\"` or `\"system\"`, or a table (vcpkg, path, git, pkg-config, \
-                 cmake, or a prebuilt include/libs). Without [target] tables the main target uses them all; otherwise the targets that list them in `deps`.",
+                "Dependencies: `name = \"vcpkg\"`, `\"pkg-config\"`, `\"cmake\"`, `\"find\"` or `\"system\"`, or a table (vcpkg, path, git, \
+                 pkg-config, cmake, find, or a prebuilt include/libs). Without [target] tables the main target uses them all; otherwise the targets that list them in `deps`.",
                 reference("dep"),
             ),
         ),
@@ -625,12 +625,23 @@ fn dep_value() -> Value {
             text("An installed CMake package (`Qt6`, `fmt`), found where find_package(<name> CONFIG) finds it."),
         ),
         (
+            "find",
+            text(
+                "A package CMake finds with its own find module (`OpenSSL`, `ZLIB`, `CURL`, `Boost`, `Python`), found as the module finds it: \
+                 `prefix`, `<Pkg>_ROOT`, CMAKE_PREFIX_PATH, PATH, pkg-config, then the system's folders.",
+            ),
+        ),
+        (
+            "static",
+            flag("For `find`: its static libraries before shared ones (the module's `<Pkg>_USE_STATIC_LIBS`)."),
+        ),
+        (
             "components",
-            texts("The CMake package's components (`[\"Core\", \"Widgets\"]`): their targets are linked."),
+            texts("The CMake package's or find module's components (`[\"Core\", \"Widgets\"]`, `[\"SSL\", \"Crypto\"]`): their targets are linked."),
         ),
         (
             "version",
-            text("The oldest version of the CMake package that will do (`\"6.5\"`), judged by its version file."),
+            text("The oldest version of the CMake package (judged by its version file) or find module package (read from its headers) that will do (`\"6.5\"`)."),
         ),
         (
             "targets",
@@ -638,7 +649,9 @@ fn dep_value() -> Value {
         ),
         (
             "prefix",
-            text_or_texts("The install folders to find the CMake package in, instead of CMake's search (`\"C:/Qt/6.8.0/msvc2022_64\"`)."),
+            text_or_texts(
+                "The install folders to find the CMake package or find module package in, instead of the search (`\"C:/Qt/6.8.0/msvc2022_64\"`).",
+            ),
         ),
         ("target", text("For path and git packages: which of its targets (default: its library).")),
         ("if", text("Used only when this condition holds.")),
@@ -653,13 +666,13 @@ fn dep_value() -> Value {
     ];
 
     json!({
-        "description": "A dependency: \"vcpkg\", \"pkg-config\", \"cmake\", \"system\", or a table.",
+        "description": "A dependency: \"vcpkg\", \"pkg-config\", \"cmake\", \"find\", \"system\", or a table.",
         "anyOf": [
             {
-                "enum": ["vcpkg", "pkg-config", "cmake", "system"],
-                "description": "The vcpkg port, pkg-config package, installed CMake package or system library of this name.",
+                "enum": ["vcpkg", "pkg-config", "cmake", "find", "system"],
+                "description": "The vcpkg port, pkg-config package, installed CMake package, find module package or system library of this name.",
             },
-            table("A dependency: one of vcpkg, path, git, pkg-config or cmake, or a prebuilt include/libs.", properties, &[]),
+            table("A dependency: one of vcpkg, path, git, pkg-config, cmake or find, or a prebuilt include/libs.", properties, &[]),
         ],
     })
 }

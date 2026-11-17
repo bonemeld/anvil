@@ -347,6 +347,7 @@ pub fn read_qt5(request: &Request, folder: &Path, toolchain: &Toolchain, profile
             targets: wanted,
             components: request.components.to_vec(),
             hint: Some(folder.to_path_buf()),
+            version: None,
         },
         usage,
     })

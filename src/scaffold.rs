@@ -66,8 +66,12 @@ pub struct AddArgs {
     #[arg(long, group = "source")]
     pub system: bool,
 
+    /// A package CMake finds with its own find module, found as that module finds it (OpenSSL, ZLIB, CURL, ...).
+    #[arg(long, value_name = "MODULE", group = "source", num_args = 0..=1, default_missing_value = "")]
+    pub find: Option<String>,
+
     /// vcpkg features, comma separated.
-    #[arg(long, value_delimiter = ',', conflicts_with_all = ["path", "git", "pkg_config", "system"])]
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["path", "git", "pkg_config", "system", "find"])]
     pub features: Vec<String>,
 
     /// Targets that use it (adds it to their deps).
@@ -518,6 +522,18 @@ fn dependency_entry(args: &AddArgs, root: &Path, vcpkg_spec: &VcpkgSpec) -> Resu
         return Ok(toml_edit::value("pkg-config"));
     } else if args.system {
         return Ok(toml_edit::value("system"));
+    } else if let Some(module) = &args.find {
+        // The module named, else the one of the dependency's name
+        let wanted = if module.is_empty() { &args.name } else { module };
+        let Some(found) = crate::find_module::module_package(wanted) else {
+            let known = crate::find_module::module_names();
+            let hint = util::did_you_mean(wanted, known.iter().copied());
+            bail!("Anvil has no find module `{wanted}`{hint}; it has {}", known.join(", "));
+        };
+        if module.is_empty() && found.name.eq_ignore_ascii_case(&args.name) {
+            return Ok(toml_edit::value("find"));
+        }
+        table.insert("find", found.name.into());
     } else {
         check_vcpkg_port(root, vcpkg_spec, &args.name)?;
         add_to_vcpkg_json(root, vcpkg_spec, &args.name, &args.features)?;

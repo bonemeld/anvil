@@ -493,6 +493,11 @@ pub struct DepSpec {
     /// be compatible with, which of its imported targets (default: those of the components, else its libraries), and
     /// the install prefixes to look in instead of CMake's search.
     pub cmake: Option<String>,
+    /// A package CMake finds with its own find module (`OpenSSL`, `ZLIB`), found as that module finds it; `static`
+    /// prefers its static libraries (the modules' `<Pkg>_USE_STATIC_LIBS`).
+    pub find: Option<String>,
+    #[serde(rename = "static")]
+    pub static_libraries: Option<bool>,
     pub components: Option<Vec<String>>,
     pub version: Option<String>,
     pub targets: Option<Vec<String>>,
@@ -518,7 +523,7 @@ const DEFAULT_UNITY_BATCH: usize = 8;
 // The keys of an option's table form
 pub const OPTION_KEYS: &[&str] = &["default", "description"];
 
-/// Reads one `[deps]` entry, from its short form ("vcpkg", "pkg-config", "cmake", "system") or its table.
+/// Reads one `[deps]` entry, from its short form ("vcpkg", "pkg-config", "cmake", "find", "system") or its table.
 pub fn parse_dep(name: &str, value: &toml::Value) -> Result<DepSpec> {
     match value {
         toml::Value::String(short_form) => match short_form.as_str() {
@@ -534,6 +539,14 @@ pub fn parse_dep(name: &str, value: &toml::Value) -> Result<DepSpec> {
                 cmake: Some(name.into()),
                 ..Default::default()
             }),
+            "find" => {
+                let spec = DepSpec {
+                    find: Some(name.into()),
+                    ..Default::default()
+                };
+                check_find(name, &spec, Place::keys(&["deps", name]).value("find"))?;
+                Ok(spec)
+            }
             "system" => Ok(DepSpec {
                 libs: Some(vec![name.into()]),
                 ..Default::default()
@@ -541,7 +554,7 @@ pub fn parse_dep(name: &str, value: &toml::Value) -> Result<DepSpec> {
             other => bail_at!(
                 Place::keys(&["deps", name]).value(other),
                 "invalid-dependency",
-                "dependency `{name} = \"{other}\"`: the short form is \"vcpkg\", \"pkg-config\", \"cmake\" or \"system\"; \
+                "dependency `{name} = \"{other}\"`: the short form is \"vcpkg\", \"pkg-config\", \"cmake\", \"find\" or \"system\"; \
                  otherwise use a table, e.g. {name} = {{ path = \"../{name}\" }} or {{ git = \"https://...\", tag = \"v1.0\" }}"
             ),
         },
@@ -804,13 +817,14 @@ fn parse_dep_table(name: &str, value: &toml::Value) -> Result<DepSpec> {
         ("git", spec.git.is_some()),
         ("pkg-config", spec.pkg_config.is_some()),
         ("cmake", spec.cmake.is_some()),
+        ("find", spec.find.is_some()),
     ];
     let given_origins: Vec<&str> = origins.iter().filter(|(_, given)| *given).map(|(key, _)| *key).collect();
     if given_origins.len() > 1 {
         bail_at!(
             entry(given_origins[1]),
             "invalid-dependency",
-            "dependency `{name}`: give only one of vcpkg, path, git, pkg-config and cmake, not {}",
+            "dependency `{name}`: give only one of vcpkg, path, git, pkg-config, cmake and find, not {}",
             given_origins.join(" and ")
         );
     }
@@ -819,7 +833,8 @@ fn parse_dep_table(name: &str, value: &toml::Value) -> Result<DepSpec> {
             Place::keys(&["deps", name]),
             "invalid-dependency",
             "dependency `{name}`: say where it comes from: vcpkg = \"{name}\", path = \"...\", git = \"...\", pkg-config = \"...\", \
-             cmake = \"<Package>\" (an installed CMake package), or include/libs for a prebuilt one"
+             cmake = \"<Package>\" (an installed CMake package), find = \"<Module>\" (one CMake finds with its find module, such as OpenSSL), \
+             or include/libs for a prebuilt one"
         );
     }
 
@@ -853,15 +868,37 @@ fn parse_dep_table(name: &str, value: &toml::Value) -> Result<DepSpec> {
     let cmake_keys = [
         ("components", spec.components.is_some()),
         ("version", spec.version.is_some()),
-        ("targets", spec.targets.is_some()),
         ("prefix", spec.prefix.is_some()),
     ];
-    if let (Some((key, _)), None) = (cmake_keys.iter().find(|(_, given)| *given), &spec.cmake) {
+    if let (Some((key, _)), None, None) = (cmake_keys.iter().find(|(_, given)| *given), &spec.cmake, &spec.find) {
         bail_at!(
             entry(key),
             "invalid-dependency",
-            "dependency `{name}`: `{key}` belongs to an installed CMake package; this one has no `cmake = \"<Package>\"`"
+            "dependency `{name}`: `{key}` belongs to an installed CMake package or a find module's; this one has no `cmake = \"<Package>\"` \
+             or `find = \"<Module>\"`"
         );
+    }
+    if let (Some(_), None) = (&spec.targets, &spec.cmake) {
+        bail_at!(
+            entry("targets"),
+            "invalid-dependency",
+            "dependency `{name}`: `targets` picks imported targets of an installed CMake package; this one has no `cmake = \"<Package>\"`{}",
+            if spec.find.is_some() {
+                " (a find module's are picked with `components`)"
+            } else {
+                ""
+            }
+        );
+    }
+    if let (Some(_), None) = (&spec.static_libraries, &spec.find) {
+        bail_at!(
+            entry("static"),
+            "invalid-dependency",
+            "dependency `{name}`: `static` picks a find module's static libraries; this one has no `find = \"<Module>\"`"
+        );
+    }
+    if let Some(module) = &spec.find {
+        check_find(name, &spec, entry("find").value(module))?;
     }
     if let Some(version) = &spec.version {
         if crate::cmake_package::parse_version(version).is_none() {
@@ -900,6 +937,37 @@ fn parse_dep_table(name: &str, value: &toml::Value) -> Result<DepSpec> {
     }
 
     Ok(spec)
+}
+
+/// A `find` dependency names a find module Anvil has, and components it has.
+fn check_find(name: &str, spec: &DepSpec, place: Place) -> Result<()> {
+    let module_name = spec.find.as_deref().unwrap_or_default();
+    let Some(module) = crate::find_module::module_package(module_name) else {
+        let known = crate::find_module::module_names();
+        let hint = crate::util::did_you_mean(module_name, known.iter().copied());
+        bail_at!(
+            place,
+            "unknown-find-module",
+            "dependency `{name}`: Anvil has no find module `{module_name}`{hint}; it has {}. A package that ships a CMake config file \
+             is `{name} = {{ cmake = \"{module_name}\" }}`",
+            known.join(", ")
+        );
+    };
+
+    if let Err(message) = module.targets(spec.components.as_deref().unwrap_or_default()) {
+        let component = spec
+            .components
+            .iter()
+            .flatten()
+            .find(|component| module.targets(std::slice::from_ref(component)).is_err());
+        let place = match component {
+            Some(component) => Place::keys(&["deps", name, "components"]).value(component),
+            None => Place::keys(&["deps", name, "components"]),
+        };
+        bail_at!(place, "unknown-component", "dependency `{name}`: {message}");
+    }
+
+    Ok(())
 }
 
 // Target keys an older format had, and what says the same now

@@ -4,6 +4,7 @@
 
 use crate::bail_at;
 use crate::cond::CondContext;
+use crate::find_module::Components;
 use crate::located::{self, At, Errors, Located, Origins, Part, Place, Scope};
 use crate::lockfile::{Declared, LockFile, Refresh};
 use crate::manifest::{self, DepSpec, Manifest, StrOrList, TestSpec};
@@ -1227,12 +1228,46 @@ impl Model {
         target.public_flags = expand_words("flags", &spec.flags)?;
         target.link_flags = expand_words("link-flags", &spec.link_flags)?;
 
-        // `openmp`, `threads`, `opengl` and `vulkan` = "system": what CMake's find modules give their users
+        // `openmp`, `threads`, `opengl` and `vulkan` = "system" (or `find = "Threads"` and the like): what CMake's find
+        // modules give their users
         let build = crate::vcpkg_tree::BuildContext::new(&self.toolchain, &self.profile);
         let system_form =
             spec.libs.as_deref() == Some(&[name.to_string()]) && spec.vcpkg.is_none() && spec.pkg_config.is_none() && spec.cmake.is_none();
-        let system = system_form.then(|| crate::vcpkg_tree::system_dependency(name, &build)).flatten();
-        if name == "vulkan" && system.as_ref().is_some_and(|usage| usage.libs.is_empty()) {
+        let find_module = spec.find.as_deref().and_then(crate::find_module::module_package);
+        let system_name = match find_module.map(|module| &module.components) {
+            Some(Components::System(system, _)) => Some(*system),
+            Some(_) => None,
+            None => system_form.then_some(name),
+        };
+        let system = match (find_module, system_name) {
+            (Some(module), Some(_)) => Some(
+                system_components(module, spec.components.as_deref().unwrap_or_default(), &self.toolchain.platform, &build)
+                    .located(key("components"), "invalid-dependency")?,
+            ),
+            (None, Some(system)) => crate::vcpkg_tree::system_dependency(system, &build),
+            _ => None,
+        };
+        let module_named = crate::find_module::module_package(name).filter(|module| !matches!(module.components, Components::System(..)));
+        if let (true, None, Some(module)) = (system_form, &system, module_named) {
+            let targets = module.targets(&[]).unwrap_or_default();
+            let names = targets
+                .first()
+                .and_then(|target| crate::find_module::find_module(target))
+                .map(|found| found.library_names());
+            let named = match names {
+                Some(names) if !names.is_empty() => format!(", and {}'s library is {} as the platform names it", module.name, names.join(" or ")),
+                _ => String::new(),
+            };
+            crate::ui::warn_at(
+                entry.clone().value("system"),
+                "system-find-module",
+                &format!(
+                    "{name} = \"system\" links -l{name}{named}: write {name} = \"find\" to have Anvil find it as CMake's Find{} does (its headers too)",
+                    module.name
+                ),
+            );
+        }
+        if system_name == Some("vulkan") && system.as_ref().is_some_and(|usage| usage.libs.is_empty()) {
             if let Some(sdk) = std::env::var_os("VULKAN_SDK").filter(|sdk| !sdk.is_empty()) {
                 let sdk = PathBuf::from(sdk);
                 let cpu = self.toolchain.platform.cpu;
@@ -1244,7 +1279,7 @@ impl Model {
                 bail_at!(
                     entry.clone(),
                     "invalid-dependency",
-                    "dependency `vulkan`: the Vulkan SDK in VULKAN_SDK ({}) has no {}, the loader library for {} programs; \
+                    "dependency `{name}`: the Vulkan SDK in VULKAN_SDK ({}) has no {}, the loader library for {} programs; \
                      install the SDK's {} libraries (a component of its installer), or build for another processor",
                     slash(&sdk),
                     slash(&library),
@@ -1255,7 +1290,7 @@ impl Model {
             bail_at!(
                 entry.clone(),
                 "invalid-dependency",
-                "dependency `vulkan`: the Vulkan SDK is not installed (VULKAN_SDK is not set); install it from https://vulkan.lunarg.com \
+                "dependency `{name}`: the Vulkan SDK is not installed (VULKAN_SDK is not set); install it from https://vulkan.lunarg.com \
                  (its installer sets VULKAN_SDK), or describe it with `include` and `libs`"
             );
         }
@@ -1267,6 +1302,14 @@ impl Model {
             target.libs.extend(usage.libs.iter().map(|lib| slash(lib)));
             target.link_flags.extend(usage.link_flags);
             target.runtime_files.extend(usage.runtime);
+            if let Some(module) = find_module {
+                target.cmake_package = Some(crate::vcpkg_tree::CmakePackage {
+                    name: module.name.to_string(),
+                    targets: system_targets(module, spec.components.as_deref().unwrap_or_default(), &self.toolchain.platform).unwrap_or_default(),
+                    components: spec.components.clone().unwrap_or_default(),
+                    ..Default::default()
+                });
+            }
         } else if name == "cuda" && system_form {
             // The CUDA toolkit's headers and libraries, its static runtime and the driver's (CMake's CUDA::cudart_static
             // and CUDA::cuda_driver)
@@ -1281,7 +1324,7 @@ impl Model {
             if self.toolchain.is_msvc_abi() && !self.profile.static_runtime {
                 target.link_flags.push(self.toolchain.linker_option("/NODEFAULTLIB:LIBCMT"));
             }
-        } else if spec.vcpkg.is_none() {
+        } else if spec.vcpkg.is_none() && find_module.is_none() {
             for lib in spec.libs.iter().flatten() {
                 let expanded = util::expand_env(lib)
                     .with_context(|| key_context("libs"))
@@ -1326,18 +1369,26 @@ impl Model {
             let cache = self.out_root.is_dir().then_some(cache_folder.as_path());
             let found = crate::cmake_package::find(&request, &self.toolchain, &self.profile, cache, &self.cmake_reads)
                 .located(key("cmake").value(package), "invalid-dependency")?;
-            let usage = found.usage;
-            target.public_system_include.extend(usage.includes);
-            target.public_defines.extend(usage.defines);
-            target.public_flags.extend(usage.flags);
-            target.public_language_flags.extend(usage.language_flags);
-            target.libs.extend(usage.libs.iter().map(|lib| slash(lib)));
-            target.link_flags.extend(usage.link_flags);
-            target.runtime_files.extend(usage.runtime);
-            target.cxx_libraries = usage.cxx_libraries;
-            target.required_std = usage.cxx_standard;
-            target.required_c_std = usage.c_standard;
-            target.cmake_package = Some(found.package);
+            apply_found(&mut target, found);
+        }
+
+        // A package CMake finds with its own find module: found now, as that module finds it
+        if let (Some(package), None) = (&spec.find, system_name) {
+            let prefixes = expand("prefix", &spec.prefix.as_ref().map(StrOrList::to_vec))?;
+            let request = crate::cmake_package::Request {
+                dependency: name,
+                package,
+                components: spec.components.as_deref().unwrap_or_default(),
+                version: spec.version.as_deref(),
+                targets: None,
+                prefixes: &prefixes,
+            };
+            let cache_folder = self.out_dir.join(".anvil").join("cmake-packages");
+            let cache = self.out_root.is_dir().then_some(cache_folder.as_path());
+            let static_libraries = spec.static_libraries.unwrap_or(false);
+            let found = crate::cmake_package::find_module(&request, static_libraries, &self.toolchain, &self.profile, cache, &self.cmake_reads)
+                .located(key("find").value(package), "invalid-dependency")?;
+            apply_found(&mut target, found);
         }
 
         self.targets.push(target);
@@ -2738,6 +2789,73 @@ fn update_submodules(name: &str, url: &str, folder: &Path) -> Result<()> {
 }
 
 /// Fills an external target from `pkg-config --cflags --libs`.
+/// An External target filled with what a CMake package or find module package gives its users.
+fn apply_found(target: &mut Target, found: crate::cmake_package::Found) {
+    let usage = found.usage;
+    target.public_system_include.extend(usage.includes);
+    target.public_defines.extend(usage.defines);
+    target.public_flags.extend(usage.flags);
+    target.public_language_flags.extend(usage.language_flags);
+    target.libs.extend(usage.libs.iter().map(|lib| slash(lib)));
+    target.link_flags.extend(usage.link_flags);
+    target.runtime_files.extend(usage.runtime);
+    target.cxx_libraries = usage.cxx_libraries;
+    target.required_std = usage.cxx_standard;
+    target.required_c_std = usage.c_standard;
+    target.programs = usage.programs;
+    target.cmake_package = Some(found.package);
+}
+
+/// The CMake targets of a built-in system dependency's components (`find = "OpenGL", components = ["GLU"]`): all of
+/// its default ones when none is given; the message naming one this platform lacks.
+fn system_targets(module: &crate::find_module::ModulePackage, components: &[String], platform: &Platform) -> Result<Vec<String>> {
+    let linux = platform.os == crate::platform::Os::Linux;
+    let defaults: &[&str] = match module.name {
+        "OpenMP" => &["CXX", "C"],
+        "OpenGL" => &["GL"],
+        _ => &[],
+    };
+    let mut names: Vec<&str> = components.iter().map(String::as_str).collect();
+    if names.is_empty() {
+        names = defaults.to_vec();
+    }
+
+    let mut targets = Vec::new();
+    for component in names {
+        let target = match (module.name, component) {
+            ("OpenMP", language) => format!("OpenMP::OpenMP_{}", language.to_uppercase()),
+            ("OpenGL", "OpenGL") if linux => "OpenGL::OpenGL".to_string(),
+            ("OpenGL", "OpenGL") => "OpenGL::GL".to_string(),
+            ("OpenGL", "EGL" | "GLX") if !linux => bail!(
+                "OpenGL's {component} is Linux's (FindOpenGL defines OpenGL::{component} there only); put the dependency under `if = \"linux\"`"
+            ),
+            ("OpenGL", other) => format!("OpenGL::{other}"),
+            _ => continue,
+        };
+        targets.push(target);
+    }
+    match module.name {
+        "Threads" => targets.push("Threads::Threads".to_string()),
+        "Vulkan" => targets.push("Vulkan::Vulkan".to_string()),
+        _ => {}
+    }
+
+    Ok(targets)
+}
+
+/// What a built-in system dependency's components give their users.
+fn system_components(
+    module: &crate::find_module::ModulePackage,
+    components: &[String],
+    platform: &Platform,
+    build: &crate::vcpkg_tree::BuildContext,
+) -> Result<crate::vcpkg_tree::Usage> {
+    let targets = system_targets(module, components, platform)?;
+    let names: Vec<&str> = targets.iter().map(String::as_str).collect();
+
+    Ok(crate::vcpkg_tree::module_usage(&names, build))
+}
+
 fn apply_pkg_config(target: &mut Target, module: &str, platform: &Platform) -> Result<()> {
     let program = pkg_config_program(platform)?;
     let query = |argument: &str| -> Result<Vec<String>> {
@@ -2786,7 +2904,7 @@ fn apply_pkg_config(target: &mut Target, module: &str, platform: &Platform) -> R
 
 /// The pkg-config to run: PKG_CONFIG, else `<triple>-pkg-config` in a cross build, else pkg-config (or pkgconf) on
 /// PATH, wrappers (.bat, .cmd) included.
-fn pkg_config_program(platform: &Platform) -> Result<PathBuf> {
+pub(crate) fn pkg_config_program(platform: &Platform) -> Result<PathBuf> {
     if let Some(configured) = std::env::var_os("PKG_CONFIG").filter(|value| !value.is_empty()) {
         let configured = configured.to_string_lossy().into_owned();
         return util::which(&configured).with_context(|| format!("PKG_CONFIG names {configured}, which is not a program on PATH"));
