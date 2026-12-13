@@ -109,6 +109,8 @@ pub struct LinkSpec<'a> {
     pub library_version: Option<&'a LibraryVersion>,
     /// DLLs loaded on the first call into them (`delay-load`): MSVC ABI only, other Windows toolchains are refused.
     pub delay_load: &'a [String],
+    /// A hot-reload module: `output` is a new name at every link, with a PDB of its own and no incremental state.
+    pub hot: bool,
 }
 
 /// A versioned shared library's names and numbers: libfoo.so.1.2.3 (`file`, what the link writes) known as
@@ -803,8 +805,9 @@ impl Toolchain {
     fn msvc_link_args(&self, spec: &LinkSpec) -> Vec<String> {
         let profile = spec.profile;
 
-        // Unoptimized debug builds relink incrementally, much faster after small changes (not with ASan: LNK4300)
-        let incremental = profile.debug && profile.opt == Opt::None && !profile.lto && profile.sanitize.is_empty();
+        // Unoptimized debug builds relink incrementally, much faster after small changes (not with ASan: LNK4300); a
+        // hot-reload module's new name at every link leaves the last link's state unused
+        let incremental = profile.debug && profile.opt == Opt::None && !profile.lto && profile.sanitize.is_empty() && !spec.hot;
         let incremental_flag = if incremental { "/INCREMENTAL" } else { "/INCREMENTAL:NO" };
         let mut args: Vec<String> = vec!["/nologo".into(), incremental_flag.into(), format!("/OUT:{}", path_text(spec.output))];
 
@@ -818,9 +821,12 @@ impl Toolchain {
             args.extend(msvc_subsystem(spec.gui).iter().map(|option| option.to_string()));
         }
 
-        // Debug info and optimization
+        // Debug info and optimization; a hot-reload module's PDB is its version's, which a debugger may hold open
         if profile.debug {
             args.push("/DEBUG".into());
+            if spec.hot {
+                args.push(format!("/PDB:{}", path_text(&spec.output.with_extension("pdb"))));
+            }
             if profile.opt != Opt::None {
                 args.extend(["/OPT:REF".into(), "/OPT:ICF".into()]);
             }
@@ -907,6 +913,17 @@ impl Toolchain {
         }
         if windows_clang {
             args.push(clang_ms_runtime_flag(profile));
+        }
+
+        // A hot-reload module's PDB is its version's (link.exe and lld-link through clang's driver), and its new name at
+        // every link leaves link.exe's incremental state unused
+        if windows_clang && spec.hot {
+            if profile.debug {
+                args.push(format!("-Wl,/PDB:{}", path_text(&spec.output.with_extension("pdb"))));
+            }
+            if profile.sanitize.is_empty() {
+                args.push("-Wl,/INCREMENTAL:NO".into());
+            }
         }
 
         // clang's driver names libcmt whatever -fms-runtime-lib says: lld-link reads the objects' runtime first and
@@ -1399,6 +1416,7 @@ mod tests {
             cxx: true,
             library_version: None,
             delay_load: &[],
+            hot: false,
         };
         toolchain.link_args(&spec)
     }
@@ -1445,6 +1463,7 @@ mod tests {
             cxx: true,
             library_version: None,
             delay_load: &delay_load,
+            hot: false,
         };
         let delayed = |toolchain: &Toolchain| -> Vec<String> {
             let args = toolchain.link_args(&spec);
@@ -1460,6 +1479,63 @@ mod tests {
         // Other systems load shared libraries their own way
         let linux = Toolchain::for_tests(Family::Gcc, platform(Cpu::X64, Os::Linux), false);
         assert!(delayed(&linux).is_empty());
+    }
+
+    #[test]
+    fn hot_reload_modules_link_a_pdb_of_their_own_without_incremental_state() {
+        let profile = Profile::resolve("debug", &Default::default()).unwrap();
+        let output = |name: &str| PathBuf::from(format!("out/{name}"));
+        let args = |toolchain: &Toolchain, file: &Path, hot: bool| -> Vec<String> {
+            let spec = LinkSpec {
+                profile: &profile,
+                shared: true,
+                gui: Gui::Off,
+                exports: false,
+                uses_program_exports: false,
+                objects: &[PathBuf::from("game.obj")],
+                libs: &[],
+                whole: &[],
+                lib_dirs: &[],
+                flags: &[],
+                output: file,
+                import_lib: Some(Path::new("out/lib/game.lib")),
+                cxx: true,
+                library_version: None,
+                delay_load: &[],
+                hot,
+            };
+            toolchain.link_args(&spec)
+        };
+
+        // link.exe and lld-link: the version's PDB, no .ilk; the import library keeps its name
+        let msvc = Toolchain::for_tests(Family::Msvc, platform(Cpu::X64, Os::Windows), true);
+        let hot = args(&msvc, &output("game.{hot-version}.dll"), true);
+        for expected in [
+            "/INCREMENTAL:NO",
+            "/OUT:out/game.{hot-version}.dll",
+            "/PDB:out/game.{hot-version}.pdb",
+            "/IMPLIB:out/lib/game.lib",
+        ] {
+            assert!(hot.contains(&expected.to_string()), "{expected} in {hot:?}");
+        }
+        let normal = args(&msvc, &output("game.dll"), false);
+        assert!(normal.contains(&"/INCREMENTAL".to_string()));
+        assert!(!normal.iter().any(|arg| arg.starts_with("/PDB:")));
+
+        // clang's driver on Windows passes them on
+        let clang = Toolchain::for_tests(Family::Clang, platform(Cpu::X64, Os::Windows), true);
+        let hot = args(&clang, &output("game.{hot-version}.dll"), true);
+        assert!(hot.contains(&"-Wl,/PDB:out/game.{hot-version}.pdb".to_string()));
+        assert!(hot.contains(&"-Wl,/INCREMENTAL:NO".to_string()));
+
+        // ELF and Mach-O: the version's own name is the one it is known by
+        let linux = Toolchain::for_tests(Family::Gcc, platform(Cpu::X64, Os::Linux), false);
+        let hot = args(&linux, &output("libgame.{hot-version}.so"), true);
+        assert!(hot.contains(&"-Wl,-soname,libgame.{hot-version}.so".to_string()));
+        assert!(!hot.iter().any(|arg| arg.contains("PDB") || arg.contains("INCREMENTAL")));
+        let macos = Toolchain::for_tests(Family::Clang, platform(Cpu::Arm64, Os::Macos), false);
+        let hot = args(&macos, &output("libgame.{hot-version}.dylib"), true);
+        assert!(hot.contains(&"-Wl,-install_name,@rpath/libgame.{hot-version}.dylib".to_string()));
     }
 
     #[test]
@@ -1524,6 +1600,7 @@ mod tests {
             cxx: true,
             library_version: None,
             delay_load: &[],
+            hot: false,
         };
 
         let linux = Toolchain::for_tests(Family::Gcc, platform(Cpu::X64, Os::Linux), false);
@@ -1599,6 +1676,7 @@ mod tests {
             cxx: true,
             library_version: None,
             delay_load: &[],
+            hot: false,
         };
         let args = linux.link_args(&spec);
         let position = |wanted: &str| args.iter().position(|arg| arg == wanted).unwrap();

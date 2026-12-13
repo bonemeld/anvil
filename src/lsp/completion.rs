@@ -701,6 +701,8 @@ mod tests {
         let keys = at("[target.app]\nkind = \"exe\"\nde|");
         assert!(keys.contains(&"deps".to_string()) && keys.contains(&"defines".to_string()));
         assert!(!keys.contains(&"kind".to_string()));
+        assert!(at("[target.app.when.debug]\nhot|").contains(&"hot-reload".to_string()));
+        assert!(!at("[defaults]\nhot|").contains(&"hot-reload".to_string()));
         assert!(at("[ta|").contains(&"target".to_string()));
         assert!(at("[target.|").contains(&"core".to_string()));
 

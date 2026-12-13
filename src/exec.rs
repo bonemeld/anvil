@@ -5,6 +5,7 @@
 use crate::db::{Database, Record, Stamp, NO_TIME_STAMP};
 use crate::depfile;
 use crate::flags::DepsFormat;
+use crate::hot_reload;
 use crate::plan::{Action, ActionKind, LibraryNames, Plan, ResponseStyle};
 use crate::timings::{self, Timing};
 use crate::toolchain::Toolchain;
@@ -64,6 +65,9 @@ pub struct Summary {
 
     /// The actions that ran, with their times and lanes, in the order they finished.
     pub timings: Vec<Timing>,
+
+    /// The actions that ran and succeeded, by index in the plan.
+    pub succeeded: Vec<usize>,
 }
 
 // Two seconds in file-time ticks (100 ns): inputs this close to an incremental link's last run defeat its time check
@@ -221,6 +225,7 @@ pub fn execute(plan: &Plan, toolchain: &Toolchain, database_dir: &Path, options:
 
     summary.elapsed = started.elapsed();
     summary.timings = std::mem::take(&mut executor.timings);
+    summary.succeeded = std::mem::take(&mut executor.ran);
     Ok(summary)
 }
 
@@ -513,6 +518,15 @@ impl Executor<'_> {
             }
         }
 
+        // A hot-reload module's pointer names the file it is about
+        if let Some(hot_module) = &action.hot_module {
+            match hot_module.current() {
+                Some(current) if current.is_file() => {}
+                Some(current) => return Some(format!("{} does not exist", file_name(&current))),
+                None => return Some(format!("{} names no file", file_name(&hot_module.pointer))),
+            }
+        }
+
         let Some(record) = self.database.record(output_ids[0]) else {
             return Some("not built yet, or its last run failed or stopped".into());
         };
@@ -781,6 +795,24 @@ fn run_action(index: usize, action: &Action, low_priority: bool) -> Outcome {
         return outcome;
     }
 
+    // A hot-reload link writes the next numbered file
+    let hot_version = action.hot_module.as_ref().map(|hot_module| hot_module.next_version());
+    let resolved;
+    let action = match hot_version {
+        Some(version) => {
+            resolved = Action {
+                args: action
+                    .args
+                    .iter()
+                    .map(|argument| argument.replace(hot_reload::VERSION_PLACEHOLDER, &version.to_string()))
+                    .collect(),
+                ..action.clone()
+            };
+            &resolved
+        }
+        None => action,
+    };
+
     // Copies and links need no process
     if let Some(source) = &action.copy_from {
         let made = if action.symlink {
@@ -854,13 +886,33 @@ fn run_action(index: usize, action: &Action, low_priority: bool) -> Outcome {
         }
     }
 
-    // DLLs the binary must delay-load (the linker drops an entry nothing imports from)
-    if let Some(binary) = action.outputs.first() {
+    // DLLs the binary must delay-load (the linker drops an entry nothing imports from); a hot-reload module's binary is
+    // the version it just wrote
+    let binary = match (&action.hot_module, hot_version) {
+        (Some(hot_module), Some(version)) => Some(hot_module.versioned(version)),
+        _ => action.outputs.first().cloned(),
+    };
+    if let Some(binary) = &binary {
         if let Err(error) = crate::delay_load::check_linked(binary, &action.must_delay_load) {
             outcome.success = false;
             outcome.error = Some(format!("{error:#}"));
             return outcome;
         }
+    }
+
+    // The pointer names the new version once it is there; versions before the previous one go
+    if let (Some(hot_module), Some(version), Some(binary)) = (&action.hot_module, hot_version, &binary) {
+        if !binary.is_file() {
+            outcome.success = false;
+            outcome.error = Some(format!("{}: the link wrote no {}", action.description, binary.display()));
+            return outcome;
+        }
+        if let Err(error) = hot_module.point_at(version) {
+            outcome.success = false;
+            outcome.error = Some(format!("{}: {error:#}", action.description));
+            return outcome;
+        }
+        hot_module.remove_old_versions(version);
     }
 
     // Headers it read

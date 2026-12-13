@@ -15,6 +15,7 @@ mod exec;
 mod export_header;
 mod find_module;
 mod flags;
+mod hot_reload;
 mod ide;
 mod install;
 mod job;
@@ -41,6 +42,7 @@ mod ui;
 mod util;
 mod vcpkg;
 mod vcpkg_tree;
+mod watch;
 
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -77,6 +79,27 @@ enum CommandLine {
         /// Build the tests too.
         #[arg(long)]
         all: bool,
+
+        #[command(flatten)]
+        plan: PlanArgs,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+
+    /// Build, then build again whenever a file of the project changes (Ctrl+C stops).
+    Watch {
+        /// Targets to build (default: all but tests).
+        targets: Vec<String>,
+
+        /// Build the tests too.
+        #[arg(long)]
+        all: bool,
+
+        /// A shell command run after each build that made something; ANVIL_CHANGED lists the programs and libraries it
+        /// made (a hot-reload module's new file), one per line, and ANVIL_PROFILE names the profile.
+        #[arg(long, value_name = "COMMAND")]
+        notify: Option<String>,
 
         #[command(flatten)]
         plan: PlanArgs,
@@ -546,6 +569,13 @@ fn main() {
     let server = matches!(command, CommandLine::Lsp { .. });
     let result = match command {
         CommandLine::Build { targets, all, plan, run } => commands::build(&start_dir, &BuildArgs::new(plan, run), &targets, all).map(|_| 0),
+        CommandLine::Watch {
+            targets,
+            all,
+            notify,
+            plan,
+            run,
+        } => watch::watch(&start_dir, &BuildArgs::new(plan, run), &targets, all, notify.as_deref()),
         CommandLine::Run { target, plan, run, args } => commands::run(&start_dir, &BuildArgs::new(plan, run), target.as_deref(), &args),
         CommandLine::Test { test, plan, run } => commands::test(&start_dir, &BuildArgs::new(plan, run), &test),
         CommandLine::Install { targets, prefix, plan, run } => {

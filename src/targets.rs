@@ -107,6 +107,9 @@ pub struct Target {
     pub cuda_flags: Vec<String>,
     pub gui: Gui,
     pub exports: bool,
+    /// A shared library a running program reloads: each link writes a numbered file, which a pointer file names
+    /// (crate::hot_reload).
+    pub hot_reload: bool,
     pub link_depends: Vec<PathBuf>,
     /// DLLs loaded on the first call into them (programs and shared libraries; Windows only).
     pub delay_load: Vec<String>,
@@ -242,6 +245,7 @@ struct Accumulated {
     c_std: Option<String>,
     gui: Option<toml::Value>,
     exports: Option<bool>,
+    hot_reload: Option<bool>,
     export_header: Option<ExportHeaderSpec>,
     output_prefix: Option<String>,
     output_name: Option<String>,
@@ -391,6 +395,7 @@ impl Target {
             cuda_flags: Vec::new(),
             gui: Gui::Off,
             exports: false,
+            hot_reload: false,
             link_depends: Vec::new(),
             delay_load: Vec::new(),
             link_language: None,
@@ -798,6 +803,10 @@ impl Target {
             .transpose()
             .at(origins.scope(&["soversion"]))?;
         self.export_header = settings.export_header.map(|spec| self.resolve_export_header(spec));
+        self.hot_reload = settings.hot_reload.unwrap_or(false);
+        if self.hot_reload {
+            self.check_hot_reload(&origins)?;
+        }
         let mut data = settings.data;
         if copies_data(self.kind) {
             data.splice(0..0, settings.shared_data);
@@ -876,6 +885,34 @@ impl Target {
         self.reject = settings.reject;
         self.exit_code = settings.exit_code;
         self.origins = origins;
+
+        Ok(())
+    }
+
+    /// A hot-reload module is a shared library whose file name is its own to choose at every link.
+    fn check_hot_reload(&self, origins: &Origins) -> Result<()> {
+        if self.kind != Kind::Shared {
+            bail_at!(
+                origins.key(&["hot-reload"]),
+                "invalid-hot-reload",
+                "hot-reload: `{}` is kind = \"{}\"; only a shared library (kind = \"shared\") is loaded, and reloaded, by a running program",
+                self.name,
+                self.kind.name()
+            );
+        }
+        if let Some(key) = [("version", &self.version), ("soversion", &self.soversion)]
+            .into_iter()
+            .find_map(|(key, value)| value.as_ref().map(|_| key))
+        {
+            bail_at!(
+                origins.key(&[key]),
+                "invalid-hot-reload",
+                "`{}` has hot-reload and {key}: a hot-reload module's file is numbered by each link (lib{}.7.so); set {key} \
+                 only where hot-reload is off (a when block of the release profile)",
+                self.name,
+                self.output_name
+            );
+        }
 
         Ok(())
     }
@@ -979,6 +1016,14 @@ fn target_only_key(spec: &TargetSpec) -> Option<&'static str> {
     keys.iter().find(|(_, given)| *given).map(|(key, _)| *key)
 }
 
+/// The first of the keys that say what a target is (`kind`, `hot-reload`) a table sets: they belong to a target
+/// table and its when blocks only.
+fn target_kind_key(spec: &TargetSpec) -> Option<&'static str> {
+    let keys = [("kind", spec.kind.is_some()), ("hot-reload", spec.hot_reload.is_some())];
+
+    keys.iter().find(|(_, given)| *given).map(|(key, _)| *key)
+}
+
 /// One table's keys and values, and those of its when blocks.
 fn check_spec(spec: &TargetSpec, table: Table, condition: &CondContext) -> Result<()> {
     if let Some(key) = target_only_key(spec).filter(|_| table != Table::Target) {
@@ -988,12 +1033,14 @@ fn check_spec(spec: &TargetSpec, table: Table, condition: &CondContext) -> Resul
             "dir, if, default and preset belong to a [target] table, not to [defaults], a preset or a when block"
         );
     }
-    if matches!(table, Table::Shared | Table::SharedWhen) && spec.kind.is_some() {
-        bail_at!(
-            Place::key("kind"),
-            "misplaced-key",
-            "kind belongs to a [target] table or its when blocks, not to [defaults], a preset or their when blocks"
-        );
+    if matches!(table, Table::Shared | Table::SharedWhen) {
+        if let Some(key) = target_kind_key(spec) {
+            bail_at!(
+                Place::key(key),
+                "misplaced-key",
+                "{key} belongs to a [target] table or its when blocks, not to [defaults], a preset or their when blocks"
+            );
+        }
     }
 
     // Values
@@ -1101,12 +1148,14 @@ impl Accumulated {
                 "dir, if, default and preset belong to a [target] table, not to [defaults], a preset or a when block"
             );
         }
-        if matches!(table, Table::Shared | Table::SharedWhen) && spec.kind.is_some() {
-            bail_at!(
-                at("kind"),
-                "misplaced-key",
-                "kind belongs to a [target] table or its when blocks, not to [defaults], a preset or their when blocks"
-            );
+        if matches!(table, Table::Shared | Table::SharedWhen) {
+            if let Some(key) = target_kind_key(spec) {
+                bail_at!(
+                    at(key),
+                    "misplaced-key",
+                    "{key} belongs to a [target] table or its when blocks, not to [defaults], a preset or their when blocks"
+                );
+            }
         }
         self.note_origins(spec, path);
 
@@ -1184,6 +1233,7 @@ impl Accumulated {
         set_if_some(&mut self.c_std, &spec.c_std);
         set_if_some(&mut self.gui, &spec.gui);
         set_if_some(&mut self.exports, &spec.exports);
+        set_if_some(&mut self.hot_reload, &spec.hot_reload);
         set_if_some(&mut self.export_header, &spec.export_header);
         set_if_some(&mut self.output_prefix, &spec.output_prefix);
         set_if_some(&mut self.output_name, &spec.output_name);
@@ -1279,6 +1329,7 @@ impl Accumulated {
             ("skip-regex", spec.skip_regex.clone()),
             ("unity", spec.unity.as_ref().and_then(located::value_text)),
             ("gui", spec.gui.as_ref().and_then(located::value_text)),
+            ("hot-reload", spec.hot_reload.map(|hot_reload| hot_reload.to_string())),
         ];
         for (key, value) in single {
             origins.note(path, &[key], value.iter());

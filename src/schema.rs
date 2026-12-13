@@ -419,6 +419,19 @@ fn target_table(kind: Table) -> Value {
             "exports",
             flag("A program that exports symbols for the modules it loads: those modules link against it."),
         ),
+    ]);
+    if !shared {
+        properties.push((
+            "hot-reload",
+            flag(
+                "A shared library a running program reloads (`[target.x.when.debug] hot-reload = true`): each link writes a \
+                 numbered file (game.7.dll with game.7.pdb, libgame.7.so), so a loaded module or a debugger's PDB never \
+                 blocks the next link, and game.dll.hot beside it names the current one for the program to load. Nothing \
+                 may link it: load it at run time, and use `header-deps` for its headers.",
+            ),
+        ));
+    }
+    properties.extend([
         ("export-header", export_header()),
         (
             "header-deps",
@@ -996,7 +1009,7 @@ mod tests {
         }
 
         // A target has every key; a when block all but those that make and place a target; [defaults], presets and their
-        // when blocks not kind
+        // when blocks not kind or hot-reload
         let without = |left_out: &[&str]| {
             target_keys
                 .iter()
@@ -1009,7 +1022,7 @@ mod tests {
         assert_same_keys(schema_keys(at(&root, &["target", "when"]), &root), without(&placing), "when");
         for shared in [&["defaults"][..], &["preset"], &["defaults", "when"], &["preset", "when"]] {
             let keys = schema_keys(at(&root, shared), &root);
-            assert_same_keys(keys, without(&[&placing[..], &["kind"]].concat()), &shared.join("."));
+            assert_same_keys(keys, without(&[&placing[..], &["kind", "hot-reload"]].concat()), &shared.join("."));
         }
 
         // [[test]]: the test's keys and the matrix; a matrix entry's test keys are the ones test_cases knows

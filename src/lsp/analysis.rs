@@ -712,7 +712,7 @@ fn summarize(model: &Model) -> ModelSummary {
                 package,
                 qualified,
                 kind: target.kind.name(),
-                output: crate::plan::artifact_path(model, target),
+                output: crate::plan::output_file(model, target),
                 dir: target.dir.clone(),
                 sources: target.sources.len(),
                 deps: target

@@ -36,6 +36,18 @@ const CLEAN_ATTEMPTS: usize = 3;
 const MACHINES: &[&str] = &["x64", "x86", "arm64", "arm"];
 
 pub fn build(start_dir: &Path, build: &BuildArgs, names: &[String], include_tests: bool) -> Result<(Model, Plan)> {
+    let (model, plan, _) = build_reporting(start_dir, build, names, include_tests, true)?;
+    Ok((model, plan))
+}
+
+/// `anvil build`, and what ran; `say_fresh`: print the summary line of a build with nothing to do.
+pub fn build_reporting(
+    start_dir: &Path,
+    build: &BuildArgs,
+    names: &[String],
+    include_tests: bool,
+    say_fresh: bool,
+) -> Result<(Model, Plan, Summary)> {
     let model = load_model_naming(start_dir, build, names)?;
 
     // What to build
@@ -48,7 +60,7 @@ pub fn build(start_dir: &Path, build: &BuildArgs, names: &[String], include_test
         bail!("nothing to build: the project has no targets (add sources under src/, or [target] tables)");
     }
 
-    build_roots(model, build, &roots)
+    run_roots(model, build, &roots, say_fresh)
 }
 
 pub fn run(start_dir: &Path, build: &BuildArgs, name: Option<&str>, args: &[String]) -> Result<i32> {
@@ -335,6 +347,11 @@ fn clean_targets(start_dir: &Path, build: &BuildArgs, names: &[String]) -> Resul
         if target.kind == Kind::Shared || (target.exports && model.toolchain.targets_windows()) {
             let import_lib = model.toolchain.shared_lib_names(&crate::targets::sanitize_name(&target.name)).1;
             files.extend(import_lib.map(|name| model.package_out_dir(target.package).join("lib").join(name)));
+        }
+
+        // A hot-reload module's every version, and its pointer
+        if let Some(binary) = plan::artifact_path(&model, target).filter(|_| target.hot_reload) {
+            files.extend(crate::hot_reload::HotModule::new(&binary).all_files());
         }
 
         let objects = model
@@ -736,7 +753,12 @@ fn same_name(left: &str, right: &str) -> bool {
 }
 
 /// Plans and runs the actions `roots` need, then prints the summary line.
-pub fn build_roots(mut model: Model, build: &BuildArgs, roots: &[usize]) -> Result<(Model, Plan)> {
+pub fn build_roots(model: Model, build: &BuildArgs, roots: &[usize]) -> Result<(Model, Plan)> {
+    let (model, plan, _) = run_roots(model, build, roots, true)?;
+    Ok((model, plan))
+}
+
+fn run_roots(mut model: Model, build: &BuildArgs, roots: &[usize], say_fresh: bool) -> Result<(Model, Plan, Summary)> {
     // The compiler cache, needed now that compiles run
     model.launcher = toolchain::find_launcher(model.launcher_setting.as_deref(), &model.root)?;
     if let Some(launcher) = &model.launcher {
@@ -777,12 +799,14 @@ pub fn build_roots(mut model: Model, build: &BuildArgs, roots: &[usize]) -> Resu
         }
         bail!("build failed ({} of {} steps)", summary.failed, summary.failed + summary.ran);
     }
-    print_summary(&model, &summary);
+    if summary.ran > 0 || say_fresh {
+        print_summary(&model, &summary);
+    }
     if build.timings {
         print_timings(&model, &summary);
     }
 
-    Ok((model, plan))
+    Ok((model, plan, summary))
 }
 
 /// --timings: the slowest actions and the time per kind, and where the trace is.

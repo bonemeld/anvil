@@ -342,7 +342,8 @@ fn project_text(
             property(&format!("{clean} && {build}"))
         );
         let _ = write!(text, "    <NMakeCleanCommandLine>{}</NMakeCleanCommandLine>\r\n", property(&clean));
-        if let Some(output) = own.and_then(|own| own.output.as_deref()) {
+        // A hot-reload module's output is its pointer file, not a binary
+        if let Some(output) = own.filter(|own| !own.hot).and_then(|own| own.output.as_deref()) {
             let _ = write!(text, "    <NMakeOutput>{}</NMakeOutput>\r\n", path(output));
         }
 

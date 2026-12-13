@@ -120,3 +120,25 @@ fn describe_symbol(view: &View, symbol: &Symbol) -> Option<String> {
         Symbol::Test { package, name } => Some(format!("test `{name}` of package `{package}`")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp::locate::SourceFile;
+    use std::path::PathBuf;
+
+    #[test]
+    fn keys_say_what_the_schema_says() {
+        let text = "[project]\nname = \"game\"\n[target.game]\nkind = \"shared\"\n[target.game.when.debug]\nhot-reload = true\n";
+        let file = SourceFile::new(PathBuf::from("C:/p/anvil.toml"), text.into(), "game".into());
+        let view = View {
+            files: vec![&file],
+            model: None,
+            ports: &[],
+        };
+
+        let (markdown, span) = hover(&view, text.find("hot-reload").unwrap() + 2).unwrap();
+        assert!(markdown.contains("game.dll.hot"), "{markdown}");
+        assert_eq!(&text[span], "hot-reload");
+    }
+}

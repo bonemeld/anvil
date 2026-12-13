@@ -122,6 +122,8 @@ pub struct TargetInfo {
     /// A program this machine can start.
     pub runnable: bool,
     pub output: Option<PathBuf>,
+    /// A hot-reload module: `output` is its pointer file, which names its current file.
+    pub hot: bool,
     /// How `anvil run` starts it (programs and tests).
     pub run: Option<RunSetup>,
     pub dir: PathBuf,
@@ -173,6 +175,17 @@ impl Ide {
             Ide::Clion => root.join(".idea"),
             Ide::Zed => root.join(".zed"),
             Ide::All => root.to_path_buf(),
+        }
+    }
+
+    /// The files `generate` writes (a folder for a list of them).
+    fn outputs(self, root: &Path, project_name: &str) -> Vec<PathBuf> {
+        match self {
+            Ide::Vs => vs::outputs(root, project_name),
+            Ide::Vscode => vscode::outputs(root),
+            Ide::Clion => clion::outputs(root),
+            Ide::Zed => zed::outputs(root),
+            Ide::All => Vec::new(),
         }
     }
 }
@@ -271,7 +284,8 @@ impl Project {
                 kind: target.kind,
                 default: target.default,
                 runnable: target.kind.is_executable() && toolchain.platform.runs_on_host(),
-                output: plan::artifact_path(model, target),
+                output: plan::output_file(model, target),
+                hot: target.hot_reload,
                 run,
                 dir: target.dir.clone(),
                 gui: target.gui != crate::flags::Gui::Off,
@@ -465,6 +479,15 @@ pub fn gather_profile(root: &Path, record: &Record, profile: &str) -> (Result<Pr
     read.sort();
     read.dedup();
     (project, read)
+}
+
+/// The files the IDEs `anvil ide` set up for the project at `root` get from every build (a folder for a list of them).
+pub fn written_files(root: &Path, project_name: &str) -> Vec<PathBuf> {
+    let Some(record) = Record::load(root) else {
+        return Vec::new();
+    };
+
+    record.ides.iter().flat_map(|ide| ide.outputs(root, project_name)).collect()
 }
 
 /// `anvil targets --json`: the project's targets and tests, as an editor extension reads them. Plans nothing, builds
@@ -673,6 +696,7 @@ fn targets_json(model: &Model, project: &Project) -> Result<Value> {
                 "default": target.default,
                 "runnable": target.runnable,
                 "output": target.output.as_deref().map(slash),
+                "hot": target.hot,
                 "workdir": run.map(|run| slash(&run.workdir)),
                 "args": run.map(|run| run.args.clone()).unwrap_or_default(),
                 "env": environment_object(run.map(|run| run.env.as_slice()).unwrap_or_default()),
@@ -783,6 +807,7 @@ fn fingerprint(ide: Ide, project: &Project, record: &Record, watched: &[PathBuf]
             default,
             runnable,
             output,
+            hot,
             run,
             dir,
             gui,
@@ -790,7 +815,7 @@ fn fingerprint(ide: Ide, project: &Project, record: &Record, watched: &[PathBuf]
             header_folders,
             object_dir,
         } = target;
-        let described = (qualified, kind, default, runnable, output, run, dir, gui, header_folders, object_dir);
+        let described = (qualified, kind, default, runnable, output, hot, run, dir, gui, header_folders, object_dir);
         text.push_str(&format!("{described:?}\n"));
         for file in files {
             sources.extend_from_slice(file.as_os_str().as_encoded_bytes());
@@ -804,13 +829,7 @@ fn fingerprint(ide: Ide, project: &Project, record: &Record, watched: &[PathBuf]
         text.push_str(&format!("{}:{:?}\n", slash(&exe), util::mtime(&exe)));
     }
 
-    let outputs = match ide {
-        Ide::Vs => vs::outputs(&project.root, &project.name),
-        Ide::Vscode => vscode::outputs(&project.root),
-        Ide::Clion => clion::outputs(&project.root),
-        Ide::Zed => zed::outputs(&project.root),
-        Ide::All => Vec::new(),
-    };
+    let outputs = ide.outputs(&project.root, &project.name);
     for output in outputs.iter().chain(watched) {
         let metadata = std::fs::metadata(output).ok();
         let state = metadata.map(|metadata| (metadata.len(), metadata.modified().ok()));
@@ -1031,6 +1050,7 @@ pub fn sample_project(root: &Path, debugger: Debugger) -> Project {
         default: kind != Kind::Test,
         runnable: true,
         output: Some(root.join("out/debug").join(format!("{name}.exe"))),
+        hot: false,
         run: Some(RunSetup {
             program: root.join("out/debug").join(format!("{name}.exe")),
             args: if kind == Kind::Test { vec!["--fast".into()] } else { Vec::new() },

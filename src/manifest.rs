@@ -198,6 +198,9 @@ pub struct TargetSpec {
     pub soversion: Option<String>,
     /// A program that exports symbols for the modules it loads: those modules link against it.
     pub exports: Option<bool>,
+    /// A shared library a running program reloads: each link writes a numbered file (game.7.dll, its own PDB), and
+    /// game.dll.hot beside it names the current one.
+    pub hot_reload: Option<bool>,
     /// Write an export macro header for this library: a path under {gen}, or a table with `path` and `macro`.
     pub export_header: Option<ExportHeaderSpec>,
     /// Targets whose include folders and definitions this one uses without linking them.

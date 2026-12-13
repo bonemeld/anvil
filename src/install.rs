@@ -3,7 +3,8 @@
 //! through.
 
 use crate::commands;
-use crate::plan::Plan;
+use crate::hot_reload::HotModule;
+use crate::plan::{self, Plan};
 use crate::platform::Cpu;
 use crate::project::Model;
 use crate::targets::{self, Kind, Target};
@@ -167,8 +168,9 @@ pub fn install(start_dir: &Path, build: &BuildArgs, names: &[String], prefix: Op
     };
     let mut libraries = HashMap::new();
     for index in &installed {
+        // A hot-reload module is loaded at run time, not linked: the package does not describe it
         let library = installer.add_target(*index)?;
-        if model.targets[*index].kind.is_library() {
+        if model.targets[*index].kind.is_library() && !model.targets[*index].hot_reload {
             libraries.insert(*index, library);
         }
     }
@@ -202,7 +204,7 @@ fn kept_libraries(model: &Model, prefix: &Path, root: &str, installed: &[usize])
         let Some(index) = model.targets.iter().position(|target| target.name == entry.owner) else {
             continue;
         };
-        let library = matches!(model.targets[index].kind, Kind::Static | Kind::Shared | Kind::Headers);
+        let library = matches!(model.targets[index].kind, Kind::Static | Kind::Shared | Kind::Headers) && !model.targets[index].hot_reload;
         if library && !installed.contains(&index) && !kept.contains(&index) && prefix.join(&entry.path).is_file() {
             kept.push(index);
         }
@@ -389,6 +391,19 @@ impl Installer<'_> {
         let mut library = InstalledLibrary::default();
 
         if let Some(file) = self.plan.artifacts.get(&index) {
+            // A hot-reload module: the version its pointer names, installed under the module's normal name
+            let (file, hot_current) = match target.hot_reload {
+                true => {
+                    let binary = plan::artifact_path(model, target).unwrap_or_else(|| file.clone());
+                    let current = HotModule::new(&binary)
+                        .current()
+                        .with_context(|| format!("{} names no file", file.display()))?;
+                    (binary, Some(current))
+                }
+                false => (file.clone(), None),
+            };
+            let file = &file;
+
             let windows = toolchain.targets_windows();
             let bin = format!("{}bin", self.root);
             let lib = format!("{}lib", self.root);
@@ -414,17 +429,22 @@ impl Installer<'_> {
                     }
                     self.add(&linked, Content::Link(version.soname.clone()), &owner, &target.name)?;
                 }
-                None => self.add(&location, Content::Copy(file.clone()), &owner, &target.name)?,
+                None => {
+                    let source = hot_current.as_ref().unwrap_or(file);
+                    self.add(&location, Content::Copy(source.clone()), &owner, &target.name)?;
+                }
             }
 
-            // The PDB the link wrote beside a program or DLL
-            let pdb = file.with_extension("pdb");
+            // The PDB the link wrote beside a program or DLL (a hot-reload module's keeps its version's name, which the
+            // DLL names)
+            let pdb = hot_current.as_ref().unwrap_or(file).with_extension("pdb");
             if folder == &bin && toolchain.is_msvc_abi() && model.profile.debug && pdb.is_file() {
                 self.add(&format!("{bin}/{}", file_name(&pdb)), Content::Copy(pdb), &owner, &target.name)?;
             }
 
-            // The import library users of a DLL link
-            if let Some(import_library) = self.plan.import_libs.get(&index).filter(|_| target.kind == Kind::Shared) {
+            // The import library users of a DLL link (nothing links a hot-reload module)
+            let linked = target.kind == Kind::Shared && !target.hot_reload;
+            if let Some(import_library) = self.plan.import_libs.get(&index).filter(|_| linked) {
                 let destination = format!("{lib}/{}", file_name(import_library));
                 self.add(&destination, Content::Copy(import_library.clone()), &owner, &target.name)?;
                 library.import_library = Some(destination);

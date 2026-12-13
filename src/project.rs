@@ -796,6 +796,14 @@ impl Model {
                     let error = Located::new(Place::default(), "dependency-cycle", format!("target `{name}` depends on itself"));
                     return Err(Scope::place(place(&[&["deps"], &["public", "deps"]], &name)).wrap(error.into()));
                 }
+                if self.targets[dependency].hot_reload {
+                    let error = self.hot_module_linked(index, dependency, place(&[&["deps"], &["public", "deps"], &["whole-archive"]], &name));
+                    errors.add(Err(error));
+                    if errors.stop() {
+                        return errors.finish();
+                    }
+                    continue;
+                }
                 deps.push((dependency, public));
             }
         }
@@ -865,6 +873,21 @@ impl Model {
         self.targets[index].needs = needs;
         self.targets[index].whole_archive = whole_archive;
         Ok(())
+    }
+
+    /// Linking a hot-reload module: its file is renamed at every link, so what links it would load a file that is gone.
+    fn hot_module_linked(&self, index: usize, module: usize, place: Place) -> anyhow::Error {
+        let target = &self.targets[module];
+        let pointer = crate::plan::output_file(self, target).unwrap_or_default();
+        let message = format!(
+            "`{}` links `{}`, a hot-reload module whose file is renamed at every link: load it at run time (LoadLibrary/dlopen of \
+             the file named in {}) and use `header-deps` for its headers",
+            self.targets[index].name,
+            target.name,
+            util::rel(&pointer, &self.root)
+        );
+
+        Located::new(place, "hot-module-linked", message).into()
     }
 
     /// Remembers a non-test target naming a [dev-deps] entry (or `entry/target`), for `check_dev_dep_uses`.

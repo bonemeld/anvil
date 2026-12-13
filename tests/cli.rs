@@ -6210,3 +6210,339 @@ fn convert_target_files_in_steps() {
         b"name=target_files\r\n"
     );
 }
+
+// 76. Hot-reload modules: a program keeps a module loaded, by the file its pointer file names, while the module is
+//     edited and linked again (and, on Windows, while a debugger holds its PDB): the link writes the next number, the
+//     pointer names it, the program loads it and sees the change; a build after is up to date, and versions before
+//     the previous one go once nothing holds them. Linking a hot-reload module, naming its file in a step, or making
+//     anything but a shared library one are errors; `targets --json` names the pointer, `clean` removes every version
+
+const HOT_MANIFEST: &str = "[project]\nname = \"hot\"\n\n\
+    [target.game]\nkind = \"shared\"\nsources = [\"game/*.c\"]\n\n\
+    [target.game.when.debug]\nhot-reload = true\n\n\
+    [target.host]\nkind = \"exe\"\nsources = [\"host/*.c\"]\n\n\
+    [target.host.when.linux]\nlibs = [\"dl\"]\n";
+
+const HOT_MODULE: &str = "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint value(void) { return 1; }\n";
+
+// host <pointer file> <go file>: loads the module the pointer names and prints its name and value(), keeps it loaded
+// until <go file> exists, then does the same with the module the pointer names then
+const HOT_HOST: &str = r#"#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#define PAUSE() Sleep(20)
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#define PAUSE() usleep(20000)
+#endif
+
+static void load(const char *pointer) {
+    char name[512] = "", path[2048];
+    FILE *file = fopen(pointer, "r");
+    if (!file || !fgets(name, sizeof name, file)) { printf("no pointer\n"); fflush(stdout); return; }
+    fclose(file);
+    name[strcspn(name, "\r\n")] = 0;
+    snprintf(path, sizeof path, "%s", pointer);
+    char *slash = strrchr(path, '/');
+    char *backslash = strrchr(path, '\\');
+    if (backslash > slash) slash = backslash;
+    snprintf(slash + 1, sizeof path - (size_t)(slash + 1 - path), "%s", name);
+#ifdef _WIN32
+    HMODULE module = LoadLibraryA(path);
+    int (*value)(void) = module ? (int (*)(void))GetProcAddress(module, "value") : 0;
+#else
+    void *module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    int (*value)(void) = module ? (int (*)(void))dlsym(module, "value") : 0;
+#endif
+    printf("%s %d\n", name, value ? value() : -1);
+    fflush(stdout);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    load(argv[1]);
+    for (;;) {
+        FILE *go = fopen(argv[2], "r");
+        if (go) { fclose(go); break; }
+        PAUSE();
+    }
+    load(argv[1]);
+    return 0;
+}
+"#;
+
+/// A hot-reload module and a program that loads it.
+fn hot_project(test: &str) -> Project {
+    let project = Project::empty(test);
+    project.write("anvil.toml", HOT_MANIFEST);
+    project.write("game/game.c", HOT_MODULE);
+    project.write("host/host.c", HOT_HOST);
+    project
+}
+
+/// What `anvil targets --json` says of a target.
+fn target_json(project: &Project, toolchain: &str, name: &str) -> serde_json::Value {
+    let run = project.anvil(&["targets", "--json", "--toolchain", toolchain]);
+    run.success();
+    let listing: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|error| panic!("{error}\n{}", run.stdout));
+    let targets = listing["targets"].as_array().unwrap();
+    targets.iter().find(|target| target["name"] == name).cloned().unwrap()
+}
+
+/// The names of a folder's files.
+fn file_names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A line the child printed, within a minute.
+fn next_line(lines: &std::sync::mpsc::Receiver<String>, what: &str) -> String {
+    lines
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("the program printed no line ({what})"))
+}
+
+/// Opens a file as a debugger holds a PDB: nobody else may open it, not even to read it (Windows).
+#[cfg(windows)]
+fn hold_exclusively(file: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(file)
+        .unwrap_or_else(|error| panic!("opening {}: {error}", file.display()))
+}
+
+fn hot_reload(toolchain: &str, test: &str) {
+    use std::io::BufRead;
+
+    let project = hot_project(test);
+    project.anvil(&["build", "--toolchain", toolchain]).success();
+
+    // The pointer file is what the listing names, and it names the first version
+    let game = target_json(&project, toolchain, "game");
+    assert_eq!(game["hot"], true, "{game}");
+    let pointer = PathBuf::from(game["output"].as_str().unwrap());
+    let folder = pointer.parent().unwrap().to_path_buf();
+    let (stem, extension) = match () {
+        _ if cfg!(windows) => ("game", "dll"),
+        _ if cfg!(target_os = "macos") => ("libgame", "dylib"),
+        _ => ("libgame", "so"),
+    };
+    assert_eq!(pointer.file_name().unwrap().to_string_lossy(), format!("{stem}.{extension}.hot"));
+    let version = |number: u32| format!("{stem}.{number}.{extension}");
+    assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(1));
+
+    // The program loads version 1 and keeps it loaded
+    let host = PathBuf::from(target_json(&project, toolchain, "host")["output"].as_str().unwrap());
+    let go = project.path("go");
+    let mut program = Command::new(&host)
+        .arg(&pointer)
+        .arg(&go)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (sender, lines) = std::sync::mpsc::channel();
+    let stdout = program.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = sender.send(line);
+        }
+    });
+    assert_eq!(next_line(&lines, "first load"), format!("{} 1", version(1)));
+
+    // Edited and linked again while it is loaded (and its PDB held as a debugger holds it): version 2
+    #[cfg(windows)]
+    let held_pdb = Some(folder.join(format!("{stem}.1.pdb")))
+        .filter(|pdb| pdb.is_file())
+        .map(|pdb| hold_exclusively(&pdb));
+    project.edit("game/game.c", "return 1;", "return 2;");
+    let run = project.anvil(&["build", "--toolchain", toolchain]);
+    run.success();
+    assert_eq!(run.linked(), 1, "{}", run.output());
+    assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(2));
+    if toolchain != "gcc" && cfg!(windows) {
+        assert!(folder.join(format!("{stem}.2.pdb")).is_file(), "{:?}", file_names(&folder));
+    }
+
+    // The program loads the new version and sees the change
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(next_line(&lines, "second load"), format!("{} 2", version(2)));
+    assert!(program.wait().unwrap().success());
+    #[cfg(windows)]
+    drop(held_pdb);
+
+    // Nothing to do after; the next link removes version 1, now released, and keeps version 2
+    project.anvil(&["build", "--toolchain", toolchain]).success().up_to_date();
+    project.edit("game/game.c", "return 2;", "return 3;");
+    project.anvil(&["build", "--toolchain", toolchain]).success();
+    assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(3));
+    let names = file_names(&folder);
+    assert!(!names.iter().any(|name| name.starts_with(&format!("{stem}.1."))), "{names:?}");
+    assert!(names.contains(&version(2)) && names.contains(&version(3)), "{names:?}");
+
+    // A versioned file gone missing is built again, under a new number
+    std::fs::remove_file(folder.join(version(3))).unwrap();
+    project.anvil(&["build", "--toolchain", toolchain]).success();
+    assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(4));
+
+    // `clean game` removes every version and the pointer
+    project.anvil(&["clean", "game", "--toolchain", toolchain]).success();
+    let names = file_names(&folder);
+    assert!(!names.iter().any(|name| name.starts_with(&format!("{stem}."))), "{names:?}");
+}
+
+#[test]
+fn hot_reload_msvc() {
+    require!("msvc");
+    hot_reload("msvc", "hot_reload_msvc");
+}
+
+#[test]
+fn hot_reload_clang_cl() {
+    require!("clang-cl");
+    hot_reload("clang-cl", "hot_reload_clang_cl");
+}
+
+#[test]
+fn hot_reload_gcc() {
+    require!("gcc");
+    hot_reload("gcc", "hot_reload_gcc");
+}
+
+#[test]
+fn hot_reload_clang() {
+    require!("clang");
+    hot_reload("clang", "hot_reload_clang");
+}
+
+#[test]
+fn hot_reload_modules_are_loaded_not_linked() {
+    require!("default");
+    let project = hot_project("hot_reload_errors");
+
+    // Linked by another target
+    let linking = format!("{HOT_MANIFEST}\n[target.engine]\nkind = \"exe\"\nsources = [\"host/*.c\"]\ndeps = [\"game\"]\n");
+    project.write("anvil.toml", &linking);
+    project
+        .anvil(&["build"])
+        .code(1)
+        .contains("`engine` links `game`, a hot-reload module whose file is renamed at every link")
+        .contains(".hot) and use `header-deps` for its headers");
+
+    // Its file named in a step; its folder is fine
+    let step =
+        |placeholder: &str| format!("{HOT_MANIFEST}\n[target.host.when.debug]\npost-build = [{{ command = \"cmake -E echo {placeholder}\" }}]\n");
+    project.write("anvil.toml", &step("{target:game}"));
+    project
+        .anvil(&["build"])
+        .code(1)
+        .contains("{target:game}: `game` is a hot-reload module, whose file is renamed at every link");
+    project.write("anvil.toml", &step("{target-dir:game}"));
+    project.anvil(&["build"]).success();
+
+    // Only a shared library reloads; hot-reload is a target's own
+    project.write("anvil.toml", &HOT_MANIFEST.replace("kind = \"shared\"", "kind = \"lib\""));
+    project.anvil(&["build"]).code(1).contains("hot-reload: `game` is kind = \"lib\"");
+    project.write("anvil.toml", &format!("{HOT_MANIFEST}\n[defaults]\nhot-reload = true\n"));
+    project
+        .anvil(&["build"])
+        .code(1)
+        .contains("hot-reload belongs to a [target] table or its when blocks");
+
+    // Off in the release profile: a normal shared library there
+    project.write("anvil.toml", HOT_MANIFEST);
+    project.anvil(&["build", "-r"]).success();
+    let release = file_names(&project.path("out/release"));
+    assert!(!release.iter().any(|name| name.ends_with(".hot")), "{release:?}");
+}
+
+// 77. `anvil watch`: builds, then builds again when a source changes and runs --notify's command with the programs it
+//     made; files in out/ and editors' temporary files are left alone; a broken manifest is an error it survives, and
+//     fixing it builds again
+
+/// Waits up to two minutes for `done` to hold, then fails naming `what` and the watch's output.
+#[track_caller]
+fn wait_until(log: &Path, what: &str, mut done: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        if started.elapsed() > Duration::from_secs(120) {
+            panic!(
+                "waited in vain for {what}; anvil watch printed:\n{}",
+                std::fs::read_to_string(log).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Ends the child however the test ends.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn watch_builds_on_change_and_notifies() {
+    require!("default");
+    let project = Project::empty("watch");
+    let manifest = "[project]\nname = \"watched\"\n";
+    project.write("anvil.toml", manifest);
+    project.write("src/main.c", "int main(void) { return 0; }\n");
+
+    let notified = project.path("notified.txt");
+    let notify = if cfg!(windows) {
+        "set ANVIL_CHANGED>> notified.txt"
+    } else {
+        "printf '%s\\n' \"$ANVIL_CHANGED\" >> notified.txt"
+    };
+    let log = project.path("watch.log");
+    let output = std::fs::File::create(&log).unwrap();
+    let mut watch = Child(
+        Command::new(common::ANVIL)
+            .args(["watch", "--notify", notify])
+            .current_dir(&project.root)
+            .env("NO_COLOR", "1")
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap(),
+    );
+    let printed = || std::fs::read_to_string(&log).unwrap_or_default();
+    let program = if cfg!(windows) { "watched.exe" } else { "/watched" };
+    let notified_of = |file: &str| std::fs::read_to_string(&notified).is_ok_and(|text| text.lines().any(|line| line.trim_end().ends_with(file)));
+
+    // The first build makes the program and says so
+    wait_until(&log, "the first build's notification", || notified_of(program));
+    std::fs::remove_file(&notified).unwrap();
+
+    // An edit builds again, named first; files in out/ and editors' temporary files, written with it, are not changes
+    project.write("src/main.c", "int main(void) { return 1; }\n");
+    project.write("out/debug/junk.txt", "x");
+    project.write("src/main.c~", "x");
+    project.write("src/.main.c.swp", "x");
+    wait_until(&log, "the rebuild's notification", || notified_of(program));
+    let changes: Vec<String> = printed().lines().filter(|line| line.contains("Changed ")).map(str::to_string).collect();
+    assert_eq!(changes.len(), 1, "{}", printed());
+    assert!(changes[0].trim_end().ends_with("Changed src/main.c"), "{}", printed());
+
+    // A broken manifest is an error the watch survives; fixed, it builds again
+    std::fs::remove_file(&notified).unwrap();
+    project.write("anvil.toml", "[project\n");
+    wait_until(&log, "the manifest's error", || printed().contains("error:"));
+    assert!(watch.0.try_wait().unwrap().is_none(), "anvil watch ended:\n{}", printed());
+    project.write("anvil.toml", &format!("{manifest}\n[defaults]\ndefines = [\"FIXED\"]\n"));
+    wait_until(&log, "the notification after the fix", || notified_of(program));
+    assert!(watch.0.try_wait().unwrap().is_none(), "anvil watch ended:\n{}", printed());
+}

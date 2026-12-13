@@ -2,6 +2,7 @@
 //! resource scripts, archives, links, build steps and DLL copies, plus compile_commands.json.
 
 use crate::flags::{path_text, CompileSpec, DepsFormat, Language, LinkSpec};
+use crate::hot_reload::{self, HotModule};
 use crate::manifest::{RunSpec, StrOrList};
 use crate::profile::Opt;
 use crate::project::Model;
@@ -83,6 +84,10 @@ pub struct Action {
 
     /// A shared library's link (Linux, macOS): its names, so that versions an earlier build made go when it runs.
     pub library_names: Option<LibraryNames>,
+
+    /// A hot-reload module's link: it writes the next numbered file (VERSION_PLACEHOLDER in the arguments), then
+    /// Anvil points the pointer file, its first output, at it.
+    pub hot_module: Option<HotModule>,
 
     /// The outputs are stamps the action does not make itself: written once it succeeds.
     pub stamp: bool,
@@ -271,6 +276,7 @@ impl Action {
             must_create: Vec::new(),
             must_delay_load: Vec::new(),
             library_names: None,
+            hot_module: None,
             stamp: false,
             incremental_state: None,
             raw_args: false,
@@ -461,6 +467,16 @@ pub fn artifact_path(model: &Model, target: &Target) -> Option<PathBuf> {
     Some(folder.join(format!("{prefix}{}{suffix}", target.output_name)))
 }
 
+/// The file a build leaves for a target, as `anvil targets --json` names it: a hot-reload module's pointer file, else
+/// `artifact_path`.
+pub fn output_file(model: &Model, target: &Target) -> Option<PathBuf> {
+    let file = artifact_path(model, target)?;
+    match target.hot_reload {
+        true => Some(hot_reload::pointer_path(&file)),
+        false => Some(file),
+    }
+}
+
 /// The targets `{target:NAME}` and the other placeholders of TARGET_PLACEHOLDERS name in a command.
 pub fn target_references(words: &[String]) -> Vec<String> {
     words.iter().flat_map(|word| target_placeholders(word)).map(|(_, name)| name).collect()
@@ -547,6 +563,16 @@ pub fn substitute_targets(word: &str, model: &Model) -> Result<String> {
         let index = model.find_target(&name)?;
         let target = &model.targets[index];
         let file = referenced_file(model, target).with_context(|| format!("{{{kind}:{name}}}: `{name}` produces no file"))?;
+
+        // A hot-reload module's file is named anew at every link: only its folder stays
+        if target.hot_reload && kind != "target-dir" {
+            let pointer = hot_reload::pointer_path(&file);
+            bail!(
+                "{{{kind}:{name}}}: `{name}` is a hot-reload module, whose file is renamed at every link; load it at run time (the file \
+                 named in {}), or use {{target-dir:{name}}}, its folder",
+                util::rel(&pointer, &model.root)
+            );
+        }
 
         // What users link: a Windows DLL's (or exporting program's) import library, else the file
         let linked = match kind {
@@ -1393,7 +1419,8 @@ impl<'a> Planner<'a> {
         flags.extend(source_args);
         let cxx = self.links_cxx(index);
 
-        // A versioned shared library is written under its full version, which links then name (libfoo.so.1.2.3)
+        // A versioned shared library is written under its full version, which links then name (libfoo.so.1.2.3); a
+        // hot-reload module under the number of the link, filled in when it runs (game.7.dll)
         let output_name = output.file_name().unwrap().to_string_lossy().into_owned();
         let library_version = match shared {
             true => self
@@ -1401,9 +1428,12 @@ impl<'a> Planner<'a> {
                 .library_version(&output_name, target.version.as_deref(), target.soversion.as_deref()),
             false => None,
         };
-        let written = library_version
-            .as_ref()
-            .map_or(output.clone(), |version| output.with_file_name(&version.file));
+        let hot_module = target.hot_reload.then(|| HotModule::new(&output));
+        let written = match (&library_version, &hot_module) {
+            (_, Some(_)) => output.with_file_name(hot_reload::versioned_name(&output_name, hot_reload::VERSION_PLACEHOLDER)),
+            (Some(version), None) => output.with_file_name(&version.file),
+            (None, None) => output.clone(),
+        };
 
         // Delay-loading is the MSVC linkers' (link.exe, lld-link); MinGW's GNU ld has no such thing
         let windows = self.toolchain.targets_windows();
@@ -1431,11 +1461,17 @@ impl<'a> Planner<'a> {
             cxx,
             library_version: library_version.as_ref(),
             delay_load: &target.delay_load,
+            hot: hot_module.is_some(),
         };
 
         // Binaries without C++ code link through the C compiler, as CMake links by the languages linked
         let linker = if cxx { &self.toolchain.linker } else { self.toolchain.c_linker() };
-        let description = format!("Linking {}", written.file_name().unwrap().to_string_lossy());
+        let written_name = written
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace(hot_reload::VERSION_PLACEHOLDER, "<n>");
+        let description = format!("Linking {written_name}");
         let mut action = Action::new(ActionKind::Link, description, linker.to_path_buf(), self.env.clone());
         action.args = self.toolchain.link_args(&spec);
         action.inputs = objects.clone();
@@ -1447,9 +1483,16 @@ impl<'a> Planner<'a> {
         action.after = own_objects.iter().map(|(_, action)| *action).chain(link.after.iter().copied()).collect();
         action.after.extend(referenced_actions);
         action.response = self.response_style();
+
+        // A hot-reload module's record is its pointer file, which Anvil writes once the link made the file it names
+        if let Some(hot_module) = &hot_module {
+            action.outputs = vec![hot_module.pointer.clone()];
+            action.hot_module = Some(hot_module.clone());
+        }
+
         // A link where it writes (the library was versioned before) is not to be written through, and versions an
         // earlier build made under other numbers go
-        action.remove_outputs_first = shared && !self.toolchain.targets_windows();
+        action.remove_outputs_first = shared && !self.toolchain.targets_windows() && hot_module.is_none();
         if action.remove_outputs_first {
             let current = library_version.iter().flat_map(|version| [version.file.clone(), version.soname.clone()]);
             action.library_names = Some(LibraryNames {
@@ -1466,10 +1509,16 @@ impl<'a> Planner<'a> {
             self.import_libs.insert(index, import_lib.clone());
             action.outputs.push(import_lib.clone());
             let remedy = if shared { "or make it kind = \"lib\"" } else { "or drop exports = true" };
-            let message = format!(
-                "`{}` exports no symbols, so there is nothing to link against: mark its API __declspec(dllexport), {remedy}",
-                target.name
-            );
+            let message = match hot_module.is_some() {
+                true => format!(
+                    "`{}` exports no symbols, so a program that loads it finds nothing in it: mark the functions it looks up __declspec(dllexport)",
+                    target.name
+                ),
+                false => format!(
+                    "`{}` exports no symbols, so there is nothing to link against: mark its API __declspec(dllexport), {remedy}",
+                    target.name
+                ),
+            };
             action.must_create.push((import_lib.clone(), message));
         }
 
@@ -1479,8 +1528,7 @@ impl<'a> Planner<'a> {
                 let message = format!(
                     "target `{}`: delay-load = [\"{dll}\"], but {} imports nothing from {dll}, so the linker ignored it: check the \
                      name, and that the DLL's import library is linked (`deps`, or `libs` for a prebuilt one)",
-                    target.name,
-                    written.file_name().unwrap().to_string_lossy()
+                    target.name, written_name
                 );
                 action.must_delay_load.push((dll.clone(), message));
             }
@@ -1501,7 +1549,8 @@ impl<'a> Planner<'a> {
             }
         }
         self.link_artifact.insert(index, (import_lib.unwrap_or_else(|| output.clone()), action));
-        self.artifacts.insert(index, output.clone());
+        let recorded = hot_module.map_or(output.clone(), |hot_module| hot_module.pointer);
+        self.artifacts.insert(index, recorded);
 
         // Runtime files (DLLs, the sanitizer's) beside every program
         if target.kind.is_executable() || shared {
@@ -1773,7 +1822,7 @@ impl<'a> Planner<'a> {
                             continue;
                         }
                         let artifact =
-                            artifact_path(self.model, &self.model.targets[referenced]).context("{target:...} names a target without a file")?;
+                            output_file(self.model, &self.model.targets[referenced]).context("{target:...} names a target without a file")?;
                         if let Some((_, action)) = self.link_artifact.get(&referenced) {
                             after.push(*action);
                         }
