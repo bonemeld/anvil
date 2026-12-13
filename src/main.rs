@@ -11,6 +11,7 @@ mod cuda;
 mod db;
 mod delay_load;
 mod depfile;
+mod elf;
 mod exec;
 mod export_header;
 mod find_module;
@@ -23,6 +24,7 @@ mod located;
 mod lockfile;
 mod lsp;
 mod manifest;
+mod package;
 mod plan;
 mod platform;
 mod profile;
@@ -125,6 +127,28 @@ enum CommandLine {
         /// Where to install (default: out/install).
         #[arg(long, value_name = "DIR")]
         prefix: Option<PathBuf>,
+
+        #[command(flatten)]
+        plan: PlanArgs,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+
+    /// Build (with the release profile unless -p names another), then write what `anvil install` would install into
+    /// packages: zip, tar.gz, tar.xz, deb, rpm, msi ([package] formats, else zip for Windows programs and tar.gz for
+    /// the others), in out/dist.
+    Package {
+        /// Targets to package (default: [package] targets, else what `anvil install` installs).
+        targets: Vec<String>,
+
+        /// Build this format only (repeatable): zip, tar.gz, tar.xz, deb, rpm, msi.
+        #[arg(long = "format", value_name = "FORMAT")]
+        formats: Vec<String>,
+
+        /// Where the packages go (default: out/dist).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
 
         #[command(flatten)]
         plan: PlanArgs,
@@ -542,6 +566,13 @@ fn main() {
         CommandLine::Install { targets, prefix, plan, run } => {
             install::install(&start_dir, &BuildArgs::new(plan, run), &targets, prefix.as_deref()).map(|_| 0)
         }
+        CommandLine::Package {
+            targets,
+            formats,
+            out,
+            plan,
+            run,
+        } => package::package(&start_dir, &BuildArgs::new(plan, run), &targets, &formats, out.as_deref()).map(|_| 0),
         CommandLine::Clean {
             targets,
             release,

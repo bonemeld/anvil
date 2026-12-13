@@ -32,19 +32,19 @@ const RELEASE_RUNTIME_MISSING: &str = "RELEASE_RUNTIME_NOT_INSTALLED";
 const CXX_EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "c++", "cp", "cu", "mm"];
 
 /// One file of the install: a copy of a built or source file, or text Anvil writes.
-enum Content {
+pub(crate) enum Content {
     Copy(PathBuf),
     Text(String),
     /// A symbolic link to a file of the same folder, by its name (a versioned library's libfoo.so.1).
     Link(String),
 }
 
-struct InstallFile {
+pub(crate) struct InstallFile {
     /// Relative to the prefix, with forward slashes.
-    destination: String,
-    content: Content,
+    pub(crate) destination: String,
+    pub(crate) content: Content,
     /// Who installs it, for messages: "target `core`".
-    owner: String,
+    pub(crate) owner: String,
     /// Who installs it, as the manifest names it: the target's name, `(package)` or `(package <profile>)`.
     manifest_owner: String,
 }
@@ -155,43 +155,27 @@ pub fn install(start_dir: &Path, build: &BuildArgs, names: &[String], prefix: Op
     commands::mark_output(&model.out_root, Some(&prefix))?;
 
     let (model, plan) = commands::build_roots(model, &build, &exported)?;
-
-    // The targets' files, then the package files describing the libraries
-    let mut installer = Installer {
-        model: &model,
-        plan: &plan,
-        prefix,
-        root,
-        files: Vec::new(),
-        destinations: HashMap::new(),
-    };
-    let mut libraries = HashMap::new();
-    for index in &installed {
-        let library = installer.add_target(*index)?;
-        if model.targets[*index].kind.is_library() {
-            libraries.insert(*index, library);
-        }
-    }
-    let mut kept_files = Installer {
-        model: &model,
-        plan: &plan,
-        prefix: installer.prefix.clone(),
-        root,
-        files: Vec::new(),
-        destinations: HashMap::new(),
-    };
-    for index in &kept {
-        libraries.insert(*index, kept_files.add_target(*index)?);
-    }
+    let installer = Installer::collect(&model, &plan, prefix, &installed, &kept)?;
 
     // What this install answers for in the manifest: its targets (the package files always)
     let scope: HashSet<String> = installed.iter().map(|index| model.targets[*index].name.clone()).collect();
-    let project = model.packages[0].manifest.project.clone().unwrap_or_default();
-    if project.export.unwrap_or(true) && !libraries.is_empty() {
-        installer.add_package_files(&exported, &libraries)?;
-    }
-
     installer.write(&scope)
+}
+
+/// The files an install of the built `installed` targets lays out in `prefix`, relative to it, without writing
+/// anything: what `anvil package` puts in its packages. `prefix` is only read (another configuration's package files).
+pub(crate) fn collect(model: &Model, plan: &Plan, prefix: PathBuf, installed: &[usize]) -> Result<Vec<InstallFile>> {
+    Ok(Installer::collect(model, plan, prefix, installed, &[])?.files)
+}
+
+/// What `anvil package` packages: the targets named, else what `anvil install` installs by default, with the
+/// libraries they need.
+pub(crate) fn packaged_targets(model: &Model, names: &[String]) -> Result<Vec<usize>> {
+    let chosen = chosen_targets(model, names)?;
+    let installed = with_needed(model, &chosen)?;
+    check_package_version(model, &installed)?;
+
+    Ok(installed)
 }
 
 /// The libraries of the project, other than `installed`, whose files this configuration's manifest in the prefix still
@@ -379,6 +363,47 @@ fn loaded_libraries(model: &Model, index: usize) -> Vec<usize> {
 }
 
 impl Installer<'_> {
+    /// The targets' files, then the package files describing the libraries: `installed`'s, and those of `kept` (the
+    /// libraries an earlier install left in the prefix), which the package keeps describing.
+    fn collect<'a>(model: &'a Model, plan: &'a Plan, prefix: PathBuf, installed: &[usize], kept: &[usize]) -> Result<Installer<'a>> {
+        let root = if model.profile.debug_runtime { "debug/" } else { "" };
+        let mut installer = Installer {
+            model,
+            plan,
+            prefix,
+            root,
+            files: Vec::new(),
+            destinations: HashMap::new(),
+        };
+        let mut libraries = HashMap::new();
+        for index in installed {
+            let library = installer.add_target(*index)?;
+            if model.targets[*index].kind.is_library() {
+                libraries.insert(*index, library);
+            }
+        }
+        let mut kept_files = Installer {
+            model,
+            plan,
+            prefix: installer.prefix.clone(),
+            root,
+            files: Vec::new(),
+            destinations: HashMap::new(),
+        };
+        for index in kept {
+            libraries.insert(*index, kept_files.add_target(*index)?);
+        }
+
+        let mut exported: Vec<usize> = installed.iter().chain(kept).copied().collect();
+        exported.sort_unstable();
+        let project = model.packages[0].manifest.project.clone().unwrap_or_default();
+        if project.export.unwrap_or(true) && !libraries.is_empty() {
+            installer.add_package_files(&exported, &libraries)?;
+        }
+
+        Ok(installer)
+    }
+
     /// A target's files: programs (with their DLLs, debug information and data) and DLLs in bin/, other libraries in
     /// lib/, a library's public headers in include/.
     fn add_target(&mut self, index: usize) -> Result<InstalledLibrary> {

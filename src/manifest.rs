@@ -39,6 +39,8 @@ pub struct Manifest {
     /// Files written before the build (what CMake writes at configure time).
     #[serde(default)]
     pub write: Vec<WriteSpec>,
+    /// What `anvil package` builds: the root package's only.
+    pub package: Option<PackageSpec>,
 
     /// The file it was read from (none for a package made from a folder's layout).
     #[serde(skip)]
@@ -55,6 +57,193 @@ pub struct WriteSpec {
     pub cond: Option<String>,
 }
 
+/// `[package]`: the packages `anvil package` builds (archives, deb, rpm, msi) and what they say about the project.
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PackageSpec {
+    /// zip, tar.gz, tar.xz, deb, rpm, msi (dmg and pkg: not yet). Default: zip for Windows programs, else tar.gz.
+    pub formats: Option<Vec<String>>,
+    /// Default: [project] name.
+    pub name: Option<String>,
+    /// Default: [project] version.
+    pub version: Option<String>,
+    /// The publisher (msi's Manufacturer).
+    pub vendor: Option<String>,
+    /// deb's Maintainer: "Name <mail>" (default: [project] authors' first).
+    pub maintainer: Option<String>,
+    pub homepage: Option<String>,
+    /// One line (default: [project] description).
+    pub summary: Option<String>,
+    /// The long description: deb's extended description, rpm's %description, msi's comments.
+    pub description_file: Option<String>,
+    /// The license text: msi's license dialog, installed to share/doc/<name>/.
+    pub license_file: Option<String>,
+    pub icon: Option<IconSpec>,
+    /// The targets packaged (default: what `anvil install` installs).
+    pub targets: Option<Vec<String>>,
+    /// The archive and msi file name, without extension: {name}, {version}, {platform}, {profile}.
+    pub file_name: Option<String>,
+    /// Archives hold one top folder named like the file (default true).
+    pub top_folder: Option<bool>,
+    /// Strip ELF and Mach-O programs and shared libraries in the package (default true).
+    pub strip: Option<bool>,
+    #[serde(default)]
+    pub files: Vec<PackageFileSpec>,
+    #[serde(default)]
+    pub shortcut: Vec<ShortcutSpec>,
+    pub linux: Option<PackageLinuxSpec>,
+    pub deb: Option<DebSpec>,
+    pub rpm: Option<RpmSpec>,
+    pub msi: Option<MsiSpec>,
+    pub sign: Option<SignSpec>,
+}
+
+/// `icon = "assets/game.ico"` (its platform by extension) or `{ windows = "game.ico", linux = "game.png" }`.
+#[derive(Debug, Clone)]
+pub enum IconSpec {
+    Path(String),
+    Platforms { windows: Option<String>, linux: Option<String> },
+}
+
+/// The table form of `icon`, which rejects unknown keys like every other table.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IconTable {
+    /// An .ico file.
+    windows: Option<String>,
+    /// A .png file (256x256).
+    linux: Option<String>,
+}
+
+/// `[[package.files]] from = "docs/**", to = "share/doc/game"`: more files for the packages.
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PackageFileSpec {
+    pub from: StrOrList,
+    pub to: String,
+}
+
+/// `[[package.shortcut]]`: a Start menu shortcut (msi), a .desktop file (deb, rpm).
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ShortcutSpec {
+    pub target: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// A desktop shortcut too (msi).
+    #[serde(default)]
+    pub desktop: bool,
+    /// The .desktop file's Categories.
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PackageLinuxSpec {
+    /// Where deb and rpm packages install (default /usr).
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DebSpec {
+    #[serde(default)]
+    pub depends: Vec<String>,
+    #[serde(default)]
+    pub recommends: Vec<String>,
+    #[serde(default)]
+    pub suggests: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub provides: Vec<String>,
+    #[serde(default)]
+    pub replaces: Vec<String>,
+    pub section: Option<String>,
+    pub priority: Option<String>,
+    pub architecture: Option<String>,
+    pub revision: Option<String>,
+    pub shlibdeps: Option<bool>,
+    pub scripts: Option<DebScripts>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct DebScripts {
+    pub preinst: Option<String>,
+    pub postinst: Option<String>,
+    pub prerm: Option<String>,
+    pub postrm: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RpmSpec {
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub provides: Vec<String>,
+    pub release: Option<String>,
+    pub group: Option<String>,
+    pub architecture: Option<String>,
+    pub autoreq: Option<bool>,
+    pub scripts: Option<RpmScripts>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct RpmScripts {
+    pub pre: Option<String>,
+    pub post: Option<String>,
+    pub preun: Option<String>,
+    pub postun: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MsiSpec {
+    /// A GUID, or a name the GUID is made from ("Acme.Game"). Default: made from vendor and name.
+    pub upgrade_code: Option<String>,
+    /// The MSI's ProductVersion when [project] version is not one (major.minor.build).
+    pub version: Option<String>,
+    /// "machine" (default) or "user".
+    pub scope: Option<String>,
+    /// "install-dir", "minimal" or "none".
+    pub ui: Option<String>,
+    /// The install folder under Program Files (default: <vendor>\<name>).
+    pub folder: Option<String>,
+    /// A Start menu folder for the shortcuts (default: none, the Start menu itself).
+    pub menu_folder: Option<String>,
+    pub add_to_path: Option<bool>,
+    pub banner: Option<String>,
+    pub dialog: Option<String>,
+    #[serde(default)]
+    pub extra_sources: Vec<String>,
+    #[serde(default)]
+    pub properties: IndexMap<String, String>,
+    #[serde(default)]
+    pub association: Vec<AssociationSpec>,
+}
+
+/// `[[package.msi.association]]`: files of an extension open with a program.
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AssociationSpec {
+    pub extension: String,
+    pub target: String,
+    pub description: Option<String>,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SignSpec {
+    /// A command signing `{file}` (signtool, AzureSignTool...): run on every .exe and .dll, then on the msi.
+    pub windows: Option<StrOrList>,
+}
+
 #[derive(Debug, Default, Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ProjectSpec {
@@ -63,12 +252,10 @@ pub struct ProjectSpec {
     /// The {version} placeholder.
     pub version: Option<String>,
 
-    // Package metadata: accepted for the record, Anvil does not use it
-    #[allow(dead_code)]
+    // Package metadata, which `anvil package` writes into the packages
     pub description: Option<String>,
-    #[allow(dead_code)]
+    /// An SPDX expression ("MIT", "Apache-2.0 OR MIT").
     pub license: Option<String>,
-    #[allow(dead_code)]
     pub authors: Option<Vec<String>>,
 
     /// C++ standard: "c++17", "c++20" (default), "c++23", "c++26" (also "17", "20" ...).
@@ -467,6 +654,34 @@ impl<'de> Deserialize<'de> for ExportHeaderSpec {
                 Ok(ExportHeaderSpec::Table {
                     path: table.path,
                     macro_name: table.macro_name,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(PathOrTable)
+    }
+}
+
+impl<'de> Deserialize<'de> for IconSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct PathOrTable;
+
+        impl<'de> serde::de::Visitor<'de> for PathOrTable {
+            type Value = IconSpec;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an icon's path, or a table with `windows` and `linux`")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<IconSpec, E> {
+                Ok(IconSpec::Path(text.to_string()))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<IconSpec, A::Error> {
+                let table = IconTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(IconSpec::Platforms {
+                    windows: table.windows,
+                    linux: table.linux,
                 })
             }
         }

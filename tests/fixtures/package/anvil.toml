@@ -1,0 +1,41 @@
+[project]
+name = "forge"
+version = "1.4.0"
+description = "A tiny forge, packaged by Anvil's tests"
+license = "MIT"
+authors = ["Anvil Tests <tests@example.com>"]
+
+[target.forgecore]
+kind = "shared"
+dir = "core"
+version = "1.4.0"
+soversion = "1"
+export-header = "forge/core_export.h"
+
+[target.forgemath]
+kind = "headers"
+dir = "math"
+
+[target.forge]
+kind = "exe"
+dir = "app"
+deps = ["forgecore", "forgemath"]
+data = ["assets/**"]
+
+[package]
+vendor = "Anvil Tests"
+homepage = "https://example.com/forge"
+license-file = "LICENSE.txt"
+description-file = "DESCRIPTION.txt"
+
+[[package.files]]
+from = "docs/*.md"
+to = "share/doc/forge"
+
+[[package.shortcut]]
+target = "forge"
+name = "Forge"
+categories = ["Development"]
+
+[package.msi]
+upgrade-code = "Anvil.Tests.Forge"

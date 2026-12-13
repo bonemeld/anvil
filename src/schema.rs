@@ -158,6 +158,7 @@ pub fn manifest_schema() -> Value {
             ),
         ),
         ("vcpkg", vcpkg_table()),
+        ("package", package_table()),
         (
             "test",
             array(
@@ -213,7 +214,6 @@ fn definitions() -> Value {
 }
 
 fn project_table() -> Value {
-    let metadata = "Package metadata, kept for the record: Anvil does not use it.";
     let properties = vec![
         ("name", text("The package's name, and its main target's (no `/` or `\\`).")),
         (
@@ -225,9 +225,18 @@ fn project_table() -> Value {
                 "description": "The package's version, without spaces, `/`, `\\`, `\"` or `;` (\"2.1.0\", \"1.4.0-beta.2\"): the {version} placeholder, and the installed package's (whose CMake package file needs one to four numbers).",
             }),
         ),
-        ("description", text(metadata)),
-        ("license", text(metadata)),
-        ("authors", texts(metadata)),
+        (
+            "description",
+            text("One line on what the project is: the packages' summary unless [package] summary says another."),
+        ),
+        (
+            "license",
+            text("An SPDX expression (\"MIT\", \"Apache-2.0 OR MIT\"): the deb's and rpm's License (rpm needs one)."),
+        ),
+        (
+            "authors",
+            texts("\"Name <mail@example.com>\": the first is the deb's Maintainer unless [package] maintainer says another."),
+        ),
         (
             "std",
             cxx_standard("C++ standard: c++17, c++20 (default), c++23, c++26 (also \"20\", \"gnu++20\")."),
@@ -254,6 +263,210 @@ fn project_table() -> Value {
     ];
 
     table("The package: its name, version, language standards and toolchain.", properties, &[])
+}
+
+/// `[package]`: what `anvil package` builds.
+fn package_table() -> Value {
+    let formats: Vec<&str> = crate::package::Format::ALL.iter().map(|format| format.name()).collect();
+    let icon_table = table(
+        "An icon for each platform.",
+        vec![
+            ("windows", text("An .ico file: the msi's icon, its shortcuts' and Add/Remove Programs'.")),
+            ("linux", text("A 256x256 .png file: the .desktop files' icon in deb and rpm packages.")),
+        ],
+        &[],
+    );
+    let file_table = table(
+        "More files for the packages.",
+        vec![
+            ("from", text_or_texts("Files or globs, from the project's folder (\"docs/**\").")),
+            ("to", text("The folder they go to in the package's layout (\"share/doc/game\").")),
+        ],
+        &["from", "to"],
+    );
+    let shortcut_table = table(
+        "A shortcut: in the Start menu (msi), a .desktop file (deb, rpm).",
+        vec![
+            ("target", text("The program it starts.")),
+            ("name", text("Its label (default: the target's name).")),
+            ("args", texts("Arguments the program gets.")),
+            ("desktop", flag("A desktop shortcut too (msi; default false).")),
+            ("categories", texts("The .desktop file's Categories (\"Game\", \"Development\").")),
+        ],
+        &["target"],
+    );
+    let linux_table = table(
+        "deb and rpm packages.",
+        vec![("prefix", text("Where they install (default \"/usr\"; \"/opt/game\").")) ],
+        &[],
+    );
+    let deb_scripts = table(
+        "Maintainer scripts: files run by dpkg.",
+        vec![
+            ("preinst", text("Run before the package is unpacked.")),
+            ("postinst", text("Run after it is unpacked.")),
+            ("prerm", text("Run before it is removed.")),
+            ("postrm", text("Run after it is removed.")),
+        ],
+        &[],
+    );
+    let deb_table = table(
+        "The .deb package.",
+        vec![
+            ("depends", texts("Depends: packages it needs (\"libc6 (>= 2.34)\"), beside what dpkg-shlibdeps finds.")),
+            ("recommends", texts("Recommends.")),
+            ("suggests", texts("Suggests.")),
+            ("conflicts", texts("Conflicts.")),
+            ("provides", texts("Provides.")),
+            ("replaces", texts("Replaces.")),
+            ("section", text("Section (default \"misc\").")),
+            ("priority", text("Priority (default \"optional\").")),
+            ("architecture", text("Architecture (default: the build's, such as amd64 or arm64; \"all\").")),
+            ("revision", text("The Debian revision after the version (\"1\").")),
+            (
+                "shlibdeps",
+                flag("Depends gets the libraries the programs link, by dpkg-shlibdeps where it is installed (default true)."),
+            ),
+            ("scripts", deb_scripts),
+        ],
+        &[],
+    );
+    let rpm_scripts = table(
+        "Scriptlets: files run by rpm.",
+        vec![
+            ("pre", text("Run before the package installs.")),
+            ("post", text("Run after it installs.")),
+            ("preun", text("Run before it is removed.")),
+            ("postun", text("Run after it is removed.")),
+        ],
+        &[],
+    );
+    let rpm_table = table(
+        "The .rpm package.",
+        vec![
+            ("requires", texts("Requires: packages or capabilities it needs (\"openssl-libs >= 3\").")),
+            ("provides", texts("Provides.")),
+            ("release", text("Release (default \"1\").")),
+            ("group", text("Group (default \"Unspecified\").")),
+            ("architecture", text("The architecture (default: the build's, such as x86_64 or aarch64; \"noarch\").")),
+            (
+                "autoreq",
+                flag("Requires gets the shared libraries the programs link, from their ELF headers (default true)."),
+            ),
+            ("scripts", rpm_scripts),
+        ],
+        &[],
+    );
+    let association_table = table(
+        "Files of an extension open with a program.",
+        vec![
+            ("extension", text("The extension, without its dot (\"forge\").")),
+            ("target", text("The program that opens them.")),
+            ("description", text("What the Explorer calls them (default: \"<extension> file\").")),
+            ("icon", text("Their .ico (default: the program's icon).")),
+        ],
+        &["extension", "target"],
+    );
+    let msi_table = table(
+        "The Windows Installer package, built with WiX 5 or newer.",
+        vec![
+            (
+                "upgrade-code",
+                text("A GUID, or a name the GUID is made from (\"Acme.Game\"). Default: made from vendor and name. Keep it for every version: it is how one upgrades another."),
+            ),
+            (
+                "version",
+                text("The MSI's version when [project] version is not one: major.minor.build, numbers only (\"1.4.0\")."),
+            ),
+            (
+                "scope",
+                choice(
+                    crate::package::spec::MSI_SCOPES,
+                    &[],
+                    "\"machine\" (default: Program Files, for every user, needs an administrator) or \"user\" (the user's programs folder, no rights needed).",
+                ),
+            ),
+            (
+                "ui",
+                choice(
+                    crate::package::spec::MSI_UIS,
+                    &[],
+                    "The installer's dialogs: \"install-dir\" (license and folder; the default with a license-file), \"minimal\" (license only) or \"none\" (the default without).",
+                ),
+            ),
+            ("folder", text("The install folder under Program Files (default: vendor\\name; per user: name).")),
+            ("menu-folder", text("A Start menu folder for the shortcuts (default: the Start menu itself).")),
+            ("add-to-path", flag("The install folder's bin goes on PATH (default false).")),
+            ("banner", text("The dialogs' top banner: a 493x58 .bmp or .png.")),
+            ("dialog", text("The first and last dialogs' background: a 493x312 .bmp or .png.")),
+            (
+                "extra-sources",
+                texts("More .wxs files; each <ComponentGroup> they define joins the package."),
+            ),
+            ("properties", map("MSI properties: `NAME = \"value\"`.", json!({ "type": "string" }))),
+            ("association", array("Files of an extension open with a program.", association_table)),
+        ],
+        &[],
+    );
+    let sign_table = table(
+        "Code signing.",
+        vec![(
+            "windows",
+            text_or_texts("A command that signs `{file}`, run on every .exe and .dll, then on the msi: [\"signtool\", \"sign\", \"/fd\", \"SHA256\", \"/a\", \"{file}\"]. signtool is found in the Windows SDK."),
+        )],
+        &["windows"],
+    );
+
+    let properties = vec![
+        (
+            "formats",
+            array(
+                "What `anvil package` builds: zip, tar.gz, tar.xz, deb, rpm, msi. Default: zip for Windows programs, tar.gz for the others. Formats of another system are skipped.",
+                json!({ "type": "string", "enum": formats }),
+            ),
+        ),
+        ("name", text("The packages' name (default: [project] name).")),
+        ("version", text("The packages' version (default: [project] version).")),
+        ("vendor", text("The publisher: the msi's Manufacturer and its folder under Program Files (msi needs one).")),
+        ("maintainer", text("\"Name <mail@example.com>\": the deb's Maintainer (default: [project] authors' first).")),
+        ("homepage", text("The project's web page.")),
+        ("summary", text("One line on what it is (default: [project] description).")),
+        (
+            "description-file",
+            text("A text file with the long description: the deb's extended description, the rpm's %description."),
+        ),
+        (
+            "license-file",
+            text("The license text: installed to share/doc/<name>/ (a deb's copyright), shown by the msi's dialogs."),
+        ),
+        (
+            "icon",
+            json!({
+                "description": "The programs' icon: an .ico (Windows) or .png (Linux) file, or a table with one of each.",
+                "anyOf": [{ "type": "string" }, icon_table],
+            }),
+        ),
+        ("targets", texts("The targets packaged, with what they need (default: what `anvil install` installs).")),
+        (
+            "file-name",
+            text("The packages' file name, without extension: {name}, {version}, {platform}, {profile} (default \"{name}-{version}-{platform}\"; not deb and rpm, which are named as their systems name them)."),
+        ),
+        ("top-folder", flag("Archives hold one top folder named like the file (default true).")),
+        ("strip", flag("Strip programs and shared libraries for Linux and macOS of their symbols (default true).")),
+        ("files", array("More files for the packages.", file_table)),
+        ("shortcut", array("Shortcuts to the programs.", shortcut_table)),
+        ("linux", linux_table),
+        ("deb", deb_table),
+        ("rpm", rpm_table),
+        ("msi", msi_table),
+        ("sign", sign_table),
+    ];
+
+    table(
+        "What `anvil package` builds from what `anvil install` installs: archives, deb, rpm and msi packages, in out/dist.",
+        properties,
+        &[],
+    )
 }
 
 fn workspace_table() -> Value {
@@ -990,6 +1203,21 @@ mod tests {
                 format!("[[target.a.post-build]]\ncommand = \"a\"\n{UNKNOWN} = 1\n"),
             ),
             (&["write"], format!("[[write]]\npath = \"a\"\ntext = \"a\"\n{UNKNOWN} = 1\n")),
+            (&["package"], format!("[package]\n{UNKNOWN} = 1\n")),
+            (&["package", "icon"], format!("[package]\nicon = {{ {UNKNOWN} = 1 }}\n")),
+            (&["package", "files"], format!("[[package.files]]\nfrom = \"a\"\nto = \"a\"\n{UNKNOWN} = 1\n")),
+            (&["package", "shortcut"], format!("[[package.shortcut]]\ntarget = \"a\"\n{UNKNOWN} = 1\n")),
+            (&["package", "linux"], format!("[package.linux]\n{UNKNOWN} = 1\n")),
+            (&["package", "deb"], format!("[package.deb]\n{UNKNOWN} = 1\n")),
+            (&["package", "deb", "scripts"], format!("[package.deb.scripts]\n{UNKNOWN} = 1\n")),
+            (&["package", "rpm"], format!("[package.rpm]\n{UNKNOWN} = 1\n")),
+            (&["package", "rpm", "scripts"], format!("[package.rpm.scripts]\n{UNKNOWN} = 1\n")),
+            (&["package", "msi"], format!("[package.msi]\n{UNKNOWN} = 1\n")),
+            (
+                &["package", "msi", "association"],
+                format!("[[package.msi.association]]\nextension = \"a\"\ntarget = \"a\"\n{UNKNOWN} = 1\n"),
+            ),
+            (&["package", "sign"], format!("[package.sign]\n{UNKNOWN} = 1\n")),
         ];
         for (path, text) in tables {
             assert_same_keys(schema_keys(at(&root, path), &root), manifest_keys(text), &path.join("."));

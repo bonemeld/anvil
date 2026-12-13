@@ -15,10 +15,12 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 crossbeam-channel = "0.5"
 ctrlc = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 globset = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 lsp-server = "0.10"
 lsp-types = "0.97"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
 md-5 = "0.11"
 rayon = "1"
 regex = "1"

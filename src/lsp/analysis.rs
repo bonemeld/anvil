@@ -253,6 +253,7 @@ fn check_tables(manifests: &[(PathBuf, String)]) {
             if let Some(version) = manifest.project.as_ref().and_then(|project| project.version.as_deref()) {
                 project::check_version(version)?;
             }
+            crate::package::spec::check(&manifest)?;
             crate::targets::check_package(&manifest, &condition)?;
             crate::profile::Profile::check_all(&manifest.profile)
         };

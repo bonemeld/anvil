@@ -267,6 +267,14 @@ impl Model {
         model.check_output_names()?;
         model.check_data_files()?;
         model.check_sources()?;
+        if options.host_tools_dir.is_none() {
+            let file = model.packages[0].manifest.file.clone();
+            let in_file = match &file {
+                Some(file) => Scope::file(file),
+                None => Scope::default(),
+            };
+            crate::package::spec::check_targets(&model).at(in_file)?;
+        }
         if options.host_tools_dir.is_none() && !crate::lsp::session::has_errors() {
             model.warn_unused_deps();
         }
@@ -453,6 +461,9 @@ impl Model {
         let check = || -> Result<()> {
             if let Some(version) = manifest.project.as_ref().and_then(|project| project.version.as_deref()) {
                 check_version(version)?;
+            }
+            if index == 0 {
+                crate::package::spec::check(&manifest)?;
             }
             targets::check_package(&manifest, &self.condition)?;
             Profile::check_all(&manifest.profile)?;
@@ -2386,6 +2397,15 @@ fn package_context(index: usize, name: &str, root: &Path) -> String {
 /// A workspace member's `[project]` keys that only the root's manifest sets (the toolchain, compiler cache, output
 /// folder, `anvil run`'s program and install's exports): an error, not silently ignored.
 fn check_member_project(root: &Path, member: &Path, manifest: &Manifest) -> Result<()> {
+    if manifest.package.is_some() {
+        bail_at!(
+            Place::keys(&["package"]).file(Some(&member.join(MANIFEST_NAME))),
+            "root-only-key",
+            "{}: [package] is read only from the workspace root, whose packages hold every member's files: move it to {}",
+            slash(&member.join(MANIFEST_NAME)),
+            slash(&root.join(MANIFEST_NAME))
+        );
+    }
     let Some(project) = &manifest.project else { return Ok(()) };
     let root_only = [
         ("toolchain", project.toolchain.is_some()),
