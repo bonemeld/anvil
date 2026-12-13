@@ -8,6 +8,18 @@ A fast, zero-ceremony build system for C and C++, written in Rust.
 - **Not error prone.** Every table rejects unknown keys (`linkflags` gets "did you mean `link-flags`?"), every condition, preset, profile and dependency is checked whether this build uses it or not, a target's settings are its own unless it says `public`, and rebuilds are decided by content hashes and full command lines.
 - **CMake conversion.** `anvil convert` runs a CMake project's `CMakeLists.txt` through an interpreter and writes an equivalent `anvil.toml`.
 
+## Install
+
+Download the archive for your machine from the [latest release](https://github.com/bonemeld/anvil/releases/latest), unpack it and put `anvil` (`anvil.exe`) on `PATH`:
+
+| Machine | Archive |
+|---|---|
+| Windows x64, arm64 | `anvil-<version>-windows-x64.zip`, `anvil-<version>-windows-arm64.zip` |
+| Linux x64, arm64 (static: any distribution) | `anvil-<version>-linux-x64.tar.gz`, `anvil-<version>-linux-arm64.tar.gz` |
+| macOS Apple silicon, Intel | `anvil-<version>-macos-arm64.tar.gz`, `anvil-<version>-macos-x64.tar.gz` |
+
+`SHA256SUMS` beside them holds their checksums. With Rust installed, `cargo install --git https://github.com/bonemeld/anvil --locked` builds and installs it instead. The VS Code extension is the release's `anvil-vscode-<version>.vsix`: `code --install-extension anvil-vscode-<version>.vsix` (see VS Code).
+
 ## Quick start
 
 ```sh

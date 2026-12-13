@@ -1,0 +1,132 @@
+# Builds Anvil for every platform it runs on, and the VS Code extension, when a version tag (v0.1.0) is pushed, and
+# publishes them as that tag's GitHub release with their SHA-256 sums. Run by hand, it builds them without publishing
+# (the files are the run's artifacts). The tag must match Cargo.toml's version.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds link musl statically: they run on any distribution
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, runs: true }
+          - { name: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, runs: false }
+          - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl, runs: true }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, runs: true }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, runs: true }
+          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin, runs: false }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml's version $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Run
+        if: matrix.runs
+        shell: bash
+        run: target/${{ matrix.target }}/release/anvil --version
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "anvil-$env:VERSION-${{ matrix.name }}"
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path target/${{ matrix.target }}/release/anvil.exe, README.md, LICENSE -DestinationPath "dist/$name.zip"
+
+      - name: Package (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          name="anvil-$VERSION-${{ matrix.name }}"
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/anvil README.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anvil-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  vscode:
+    name: VS Code extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - run: npm ci
+
+      - name: Package
+        run: |
+          version=$(node -p "require('./package.json').version")
+          npm run package -- --out "anvil-vscode-$version.vsix"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anvil-vscode
+          path: editors/vscode/*.vsix
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, vscode]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Anvil $GITHUB_REF_NAME" --generate-notes

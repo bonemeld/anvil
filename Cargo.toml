@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "A fast, zero-ceremony build system for C and C++"
 license = "MIT"
+repository = "https://github.com/bonemeld/anvil"
 
 [[bin]]
 name = "anvil"
