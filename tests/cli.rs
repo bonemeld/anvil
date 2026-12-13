@@ -6497,21 +6497,23 @@ impl Drop for Child {
 fn watch_builds_on_change_and_notifies() {
     require!("default");
     let project = Project::empty("watch");
-    let manifest = "[project]\nname = \"watched\"\n";
-    project.write("anvil.toml", manifest);
-    project.write("src/main.c", "int main(void) { return 0; }\n");
+    let manifest = |code: u32| format!("[project]\nname = \"watched\"\n\n[defaults]\ndefines = [\"CODE={code}\"]\n");
+    project.write("anvil.toml", &manifest(0));
+    project.write("src/main.c", "int main(void) { return CODE; }\n");
 
-    let notified = project.path("notified.txt");
+    // What the watch prints and its command writes go outside the project, where they are no changes
+    let outside = Project::empty("watch_output");
+    let notified = outside.path("notified.txt");
     let notify = if cfg!(windows) {
-        "set ANVIL_CHANGED>> notified.txt"
+        format!("set ANVIL_CHANGED>> \"{}\"", notified.display())
     } else {
-        "printf '%s\\n' \"$ANVIL_CHANGED\" >> notified.txt"
+        format!("printf '%s\\n' \"$ANVIL_CHANGED\" >> '{}'", notified.display())
     };
-    let log = project.path("watch.log");
+    let log = outside.path("watch.log");
     let output = std::fs::File::create(&log).unwrap();
     let mut watch = Child(
         Command::new(common::ANVIL)
-            .args(["watch", "--notify", notify])
+            .args(["watch", "--notify", &notify])
             .current_dir(&project.root)
             .env("NO_COLOR", "1")
             .stdout(output.try_clone().unwrap())
@@ -6528,7 +6530,7 @@ fn watch_builds_on_change_and_notifies() {
     std::fs::remove_file(&notified).unwrap();
 
     // An edit builds again, named first; files in out/ and editors' temporary files, written with it, are not changes
-    project.write("src/main.c", "int main(void) { return 1; }\n");
+    project.write("src/main.c", "int main(void) { return CODE + 1; }\n");
     project.write("out/debug/junk.txt", "x");
     project.write("src/main.c~", "x");
     project.write("src/.main.c.swp", "x");
@@ -6537,12 +6539,12 @@ fn watch_builds_on_change_and_notifies() {
     assert_eq!(changes.len(), 1, "{}", printed());
     assert!(changes[0].trim_end().ends_with("Changed src/main.c"), "{}", printed());
 
-    // A broken manifest is an error the watch survives; fixed, it builds again
+    // A broken manifest is an error the watch survives; fixed (with a new definition), it builds again
     std::fs::remove_file(&notified).unwrap();
     project.write("anvil.toml", "[project\n");
     wait_until(&log, "the manifest's error", || printed().contains("error:"));
     assert!(watch.0.try_wait().unwrap().is_none(), "anvil watch ended:\n{}", printed());
-    project.write("anvil.toml", &format!("{manifest}\n[defaults]\ndefines = [\"FIXED\"]\n"));
+    project.write("anvil.toml", &manifest(2));
     wait_until(&log, "the notification after the fix", || notified_of(program));
     assert!(watch.0.try_wait().unwrap().is_none(), "anvil watch ended:\n{}", printed());
 }
