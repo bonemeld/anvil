@@ -3,6 +3,7 @@
 mod cmake_package;
 mod cmake_script;
 mod cmake_tool;
+mod coff;
 mod commands;
 mod cond;
 mod convert;

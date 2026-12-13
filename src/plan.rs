@@ -31,6 +31,8 @@ pub enum ActionKind {
     Link,
     Run,
     Copy,
+    /// The .def file of an `export-all` DLL, written from its objects (no process).
+    Exports,
 }
 
 /// How a long command line goes into a response file.
@@ -580,6 +582,11 @@ pub fn dependency_program(model: &Model, dependency: &str, name: &str) -> Result
     }
 }
 
+/// Whether a file is a module-definition file (.def).
+fn is_definition_file(file: &Path) -> bool {
+    file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("def"))
+}
+
 /// Replaces `{target:NAME}` (and the other placeholders of TARGET_PLACEHOLDERS) with each target's files, and
 /// `{program:<dependency>/<name>}` with a dependency's program.
 pub fn substitute_targets(word: &str, model: &Model) -> Result<String> {
@@ -730,8 +737,10 @@ impl<'a> Planner<'a> {
         }
 
         // Compiles, with the sources Qt's tools write
+        // A step's output the target also lists (as `anvil convert` writes them) compiles once
         let mut sources = target.sources.clone();
-        sources.extend(generated_sources);
+        let listed: HashSet<String> = sources.iter().map(|source| util::path_key(source)).collect();
+        sources.extend(generated_sources.into_iter().filter(|source| !listed.contains(&util::path_key(source))));
         sources.extend(self.plan_qt(index)?);
         self.plan_compiles(index, &sources)?;
 
@@ -1433,8 +1442,36 @@ impl<'a> Planner<'a> {
             flags.push(substitute_targets(flag, self.model)?);
         }
 
-        // Module-definition files and manifests listed with the sources
-        let (source_args, source_files) = self.source_link_args(target)?;
+        // Module-definition files and manifests listed with the sources; with export-all, MSVC's ABI links one .def
+        // of every symbol, which takes in those listed
+        let windows = self.toolchain.targets_windows();
+        let mut export_all_action = None;
+        let (mut source_args, mut source_files) = self.source_link_args(target)?;
+        if target.export_all && windows && self.toolchain.is_msvc_abi() && (shared || target.exports) {
+            let mut inputs = objects.clone();
+            inputs.extend(link.whole.iter().map(PathBuf::from).filter(|library| library.is_absolute()));
+            inputs.extend(source_files.iter().filter(|file| is_definition_file(file)).cloned());
+            source_args.retain(|argument| !argument.contains("/DEF:"));
+            source_files.retain(|file| !is_definition_file(file));
+
+            let definitions = self.object_dir(target).join(format!("{}.def", targets::sanitize_name(&target.name)));
+            let text = path_text(&definitions);
+            source_args.push(if self.toolchain.family.is_msvc_style() {
+                format!("/DEF:{text}")
+            } else {
+                format!("-Wl,/DEF:{text}")
+            });
+            source_files.push(definitions.clone());
+
+            let description = format!("Exporting {}", util::rel(&definitions, &self.model.root));
+            let mut action = Action::new(ActionKind::Exports, description, PathBuf::new(), self.env.clone());
+            action.inputs = inputs;
+            action.outputs = vec![definitions];
+            action.after = own_objects.iter().map(|(_, action)| *action).chain(link.after.iter().copied()).collect();
+            export_all_action = Some(self.push(action));
+        } else if target.export_all && windows && (shared || target.exports) {
+            source_args.push("-Wl,--export-all-symbols".to_string());
+        }
         flags.extend(source_args);
         let cxx = self.links_cxx(index);
 
@@ -1451,7 +1488,6 @@ impl<'a> Planner<'a> {
             .map_or(output.clone(), |version| output.with_file_name(&version.file));
 
         // Delay-loading is the MSVC linkers' (link.exe, lld-link); MinGW's GNU ld has no such thing
-        let windows = self.toolchain.targets_windows();
         if !target.delay_load.is_empty() && windows && !self.toolchain.is_msvc_abi() {
             bail!(
                 "delay-load needs the MSVC linker (link.exe or lld-link), and MinGW's cannot delay-load a DLL; build with \
@@ -1491,6 +1527,7 @@ impl<'a> Planner<'a> {
         action.outputs = vec![written.clone()];
         action.after = own_objects.iter().map(|(_, action)| *action).chain(link.after.iter().copied()).collect();
         action.after.extend(referenced_actions);
+        action.after.extend(export_all_action);
         action.response = self.response_style();
         // A link where it writes (the library was versioned before) is not to be written through, and versions an
         // earlier build made under other numbers go
@@ -1510,7 +1547,11 @@ impl<'a> Planner<'a> {
         if let Some(import_lib) = &import_lib {
             self.import_libs.insert(index, import_lib.clone());
             action.outputs.push(import_lib.clone());
-            let remedy = if shared { "or make it kind = \"lib\"" } else { "or drop exports = true" };
+            let remedy = match (target.export_all, shared) {
+                (true, _) => "or define something in its sources (export-all exports what they define)",
+                (false, true) => "or make it kind = \"lib\"",
+                (false, false) => "or drop exports = true",
+            };
             let message = format!(
                 "`{}` exports no symbols, so there is nothing to link against: mark its API __declspec(dllexport), {remedy}",
                 target.name

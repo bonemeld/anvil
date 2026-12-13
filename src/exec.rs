@@ -781,6 +781,15 @@ fn run_action(index: usize, action: &Action, low_priority: bool) -> Outcome {
         return outcome;
     }
 
+    // An export-all DLL's .def file is written here
+    if action.kind == ActionKind::Exports {
+        match crate::coff::write_definition_file(&action.inputs, &action.outputs[0]) {
+            Ok(()) => outcome.success = true,
+            Err(error) => outcome.error = Some(format!("{}: {error:#}", action.description)),
+        }
+        return outcome;
+    }
+
     // Copies and links need no process
     if let Some(source) = &action.copy_from {
         let made = if action.symlink {
@@ -1413,6 +1422,9 @@ fn brief_arguments(arguments: &[&str]) -> String {
 
 /// A printable command line (for --verbose).
 pub fn command_line(action: &Action) -> String {
+    if action.kind == ActionKind::Exports {
+        return format!("(Anvil) write {} exporting the symbols of {} files", action.outputs[0].display(), action.inputs.len());
+    }
     if let Some(source) = &action.copy_from {
         let verb = if action.symlink { "symlink" } else { "copy" };
         return format!("{verb} {} {}", source.display(), action.outputs[0].display());

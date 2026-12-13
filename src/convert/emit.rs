@@ -331,6 +331,15 @@ enum DependencyEntry {
     PkgConfig(String),
     /// A dependency Anvil has built in: `openmp`, `threads`, `opengl`, `vulkan` (`"system"`).
     System,
+    /// A package CMake finds with its own find module (`find = "OpenSSL"`), with what find_package() asked.
+    Find {
+        package: String,
+        components: Vec<String>,
+        version: Option<String>,
+        static_libraries: bool,
+        prefix: Option<String>,
+        note: Option<String>,
+    },
     /// An installed CMake package no vcpkg port stands for: its name, components and version.
     Cmake {
         package: String,
@@ -648,6 +657,11 @@ impl Emitter {
             value.is_none_or(|item| super::model::constant_truth(&item.value.1) != Some(false))
         };
         let (cxx_extensions, c_extensions) = (extensions("cxx-extensions"), extensions("c-extensions"));
+        let exports = target
+            .settings
+            .iter()
+            .any(|item| item.value.0 == "exports" && super::model::constant_truth(&item.value.1) == Some(true));
+        let takes_export_all = matches!(converted.kind, "shared" | "lib" | "object") || (converted.kind == "exe" && exports);
         for item in &target.settings {
             let (key, value) = &item.value;
             let condition = relative_condition(&item.condition);
@@ -665,6 +679,9 @@ impl Emitter {
                     }
                 }
                 "gui" | "default" | "qt" => converted.blocks.set(condition, key, Value::Bool(value == "true")),
+                // CMake ignores it on programs that export nothing (CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS sets it on all)
+                "export-all" if takes_export_all => converted.blocks.set(condition, key, Value::Bool(true)),
+                "export-all" => {}
                 _ => converted.blocks.set(condition, key, Value::Text(value.clone())),
             }
         }
@@ -1600,6 +1617,13 @@ impl Emitter {
             return (package.to_lowercase(), self.cmake_entry(package));
         }
 
+        // A package CMake finds with its own find module, whose port no vcpkg.json lists: found as that module finds it
+        if let Some(module) = crate::find_module::module_of_target(full) {
+            if let Some(request) = self.cmake.builtin.find_modules.get(module.name) {
+                return (request.package.to_lowercase(), self.find_entry(module, request));
+            }
+        }
+
         // Known names
         for (pattern, port) in KNOWN_PORTS {
             let matches = match pattern.strip_suffix("::") {
@@ -1667,6 +1691,36 @@ impl Emitter {
         }
 
         (namespace.replace('_', "-"), DependencyEntry::Vcpkg { verified: false, note: None })
+    }
+
+    /// A `find` dependency, with the components and version find_package() asked for; components Anvil's module does
+    /// not take (CURL's protocols) are left out with a note.
+    fn find_entry(&self, module: &crate::find_module::ModulePackage, request: &super::builtins::FindRequest) -> DependencyEntry {
+        let (mut components, version) = self.cmake.package_requests.get(&request.package).cloned().unwrap_or_default();
+        let mut note = None;
+        if module.targets(&components).is_err() {
+            note = Some(format!(
+                "find_package({}) asks for COMPONENTS {}, which Anvil's {} does not take ({}): left out",
+                request.package,
+                components.join(" "),
+                module.name,
+                module.component_names().join(", ")
+            ));
+            components.clear();
+        }
+
+        let prefix = request.prefix.as_ref().map(|prefix| match prefix.starts_with(&self.root) {
+            true => self.path_text(prefix, &self.root),
+            false => slash(prefix),
+        });
+        DependencyEntry::Find {
+            package: request.package.clone(),
+            components,
+            version,
+            static_libraries: request.static_libraries,
+            prefix,
+            note,
+        }
     }
 
     /// An installed CMake package find_package found, with the components and version it asked for.
@@ -2678,6 +2732,30 @@ impl Emitter {
                     }
                     DependencyEntry::PkgConfig(module) => (format!("{{ pkg-config = {} }}", quote(module)), None),
                     DependencyEntry::System => ("\"system\"".to_string(), None),
+                    DependencyEntry::Find {
+                        package,
+                        components,
+                        version,
+                        static_libraries,
+                        prefix,
+                        note,
+                    } => {
+                        let mut value = format!("{{ find = {}", quote(package));
+                        if !components.is_empty() {
+                            let quoted: Vec<String> = components.iter().map(|component| quote(component)).collect();
+                            value.push_str(&format!(", components = [{}]", quoted.join(", ")));
+                        }
+                        if let Some(version) = version {
+                            value.push_str(&format!(", version = {}", quote(version)));
+                        }
+                        if *static_libraries {
+                            value.push_str(", static = true");
+                        }
+                        if let Some(prefix) = prefix {
+                            value.push_str(&format!(", prefix = {}", quote(prefix)));
+                        }
+                        (format!("{value} }}"), note.clone())
+                    }
                     DependencyEntry::Cmake {
                         package,
                         components,

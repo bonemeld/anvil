@@ -698,6 +698,26 @@ pub(crate) fn module_package(name: &str) -> Option<&'static ModulePackage> {
         .find(|package| package.name.eq_ignore_ascii_case(name) || package.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)))
 }
 
+/// The find module package whose imported targets have this target's namespace (`OpenSSL::SSL`, `SQLite::SQLite3`,
+/// `ZLIB::ZLIB`, any case); not one of Anvil's system dependencies.
+pub(crate) fn module_of_target(target: &str) -> Option<&'static ModulePackage> {
+    let namespace = target.split("::").next().unwrap_or(target);
+    let namespaces = |package: &ModulePackage| -> Vec<&'static str> {
+        match &package.components {
+            Components::Targets(targets, _) => targets.iter().filter_map(|target| target.split("::").next()).collect(),
+            _ => Vec::new(),
+        }
+    };
+
+    MODULE_PACKAGES
+        .iter()
+        .filter(|package| !matches!(package.components, Components::System(..)))
+        .find(|package| {
+            let names = [package.name].into_iter().chain(package.aliases.iter().copied()).chain(namespaces(package));
+            names.into_iter().any(|name| name.eq_ignore_ascii_case(namespace))
+        })
+}
+
 /// The names `find = "..."` takes, for messages.
 pub(crate) fn module_names() -> Vec<&'static str> {
     MODULE_PACKAGES.iter().map(|package| package.name).collect()
@@ -1678,6 +1698,10 @@ mod tests {
 
     #[test]
     fn knows_module_only_packages() {
+        assert_eq!(module_of_target("SQLite::SQLite3").map(|package| package.name), Some("SQLite3"));
+        assert_eq!(module_of_target("python3::python").map(|package| package.name), Some("Python"));
+        assert_eq!(module_of_target("OpenSSL::Crypto").map(|package| package.name), Some("OpenSSL"));
+        assert!(module_of_target("Threads::Threads").is_none() && module_of_target("fmt::fmt").is_none());
         assert_eq!(module_only_package("openssl").map(|(_, pc, _)| pc), Some(Some("libssl")));
         assert_eq!(module_only_package("PNG").map(|(_, pc, _)| pc), Some(Some("libpng")));
         assert!(module_only_package("fmt").is_none() && module_only_package("Threads").is_none());

@@ -286,6 +286,13 @@ impl Interpreter {
         target.helper = self.call_stack.last().map(|call| call.function.clone());
         target.std = self.get_variable("CMAKE_CXX_STANDARD").and_then(|standard| standard.parse().ok());
         target.c_std = self.get_variable("CMAKE_C_STANDARD").and_then(|standard| standard.parse().ok());
+        if self.get_variable("CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS").is_some_and(|value| model::constant_truth(&value) == Some(true)) {
+            target.settings.push(Item {
+                condition: None,
+                public: false,
+                value: ("export-all", "true".to_string()),
+            });
+        }
         for (variable, key) in [("CMAKE_CXX_EXTENSIONS", "cxx-extensions"), ("CMAKE_C_EXTENSIONS", "c-extensions")] {
             if let Some(value) = self.get_variable(variable).filter(|value| !value.is_empty()) {
                 target.settings.push(Item {
@@ -1157,11 +1164,16 @@ impl Interpreter {
                     value: items.join(";"),
                 });
             }
+            // Every symbol of a DLL exported (the emitter keeps it where Anvil takes it)
             "WINDOWS_EXPORT_ALL_SYMBOLS" => {
+                let settings = &mut self.targets.get_mut(target).unwrap().settings;
+                settings.retain(|item| item.value.0 != "export-all");
                 if model::constant_truth(&items.join(";")) == Some(true) {
-                    let note = "WINDOWS_EXPORT_ALL_SYMBOLS: Anvil does not export every symbol of a DLL; mark the API with an \
-                                export macro (`export-header`) or list a .def file in `link-flags`";
-                    self.targets.get_mut(target).unwrap().notes.push(note.into());
+                    settings.push(Item {
+                        condition: None,
+                        public: false,
+                        value: ("export-all", "true".to_string()),
+                    });
                 }
             }
             // The top folder's CMAKE_MSVC_RUNTIME_LIBRARY becomes the profiles' runtime; another one is a note
@@ -3200,8 +3212,46 @@ add_executable(app main.cpp $<TARGET_OBJECTS:objects>)
         );
         assert!(toml.contains("[target.lib.public]\ninclude = [\".\"]"), "{toml}");
         assert!(toml.contains("defines = [\"LIB_BUILDING\"]"), "{toml}");
-        assert!(toml.contains("# TODO: WINDOWS_EXPORT_ALL_SYMBOLS"), "{toml}");
+        assert!(toml.contains("export-all = true"), "{toml}");
+        assert!(!toml.contains("WINDOWS_EXPORT_ALL_SYMBOLS"), "{toml}");
         assert!(toml.contains("deps = [\"objects\"]"), "{toml}");
+    }
+
+    #[test]
+    fn export_all_variable_reaches_libraries_and_exporting_programs_only() {
+        let cmake = r#"
+cmake_minimum_required(VERSION 3.20)
+project(everything CXX)
+set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
+add_library(engine SHARED engine.cpp)
+add_library(core core.cpp)
+add_executable(host host.cpp)
+set_target_properties(host PROPERTIES ENABLE_EXPORTS ON)
+add_executable(tool tool.cpp)
+add_library(quiet SHARED quiet.cpp)
+set_target_properties(quiet PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
+"#;
+        let files = [
+            ("CMakeLists.txt", cmake),
+            ("engine.cpp", "\n"),
+            ("core.cpp", "\n"),
+            ("host.cpp", "int main() {}\n"),
+            ("tool.cpp", "int main() {}\n"),
+            ("quiet.cpp", "\n"),
+        ];
+        let toml = convert_files("everything", &files);
+        let table = |name: &str| {
+            let start = toml.find(&format!("[target.{name}]")).unwrap_or_else(|| panic!("no {name}: {toml}"));
+            let rest = &toml[start + 1..];
+            rest[..rest.find("\n[").unwrap_or(rest.len())].to_string()
+        };
+
+        for name in ["engine", "core", "host"] {
+            assert!(table(name).contains("export-all = true"), "{name}: {toml}");
+        }
+        for name in ["tool", "quiet"] {
+            assert!(!table(name).contains("export-all"), "{name}: {toml}");
+        }
     }
 
     #[test]

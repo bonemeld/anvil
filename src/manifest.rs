@@ -198,6 +198,9 @@ pub struct TargetSpec {
     pub soversion: Option<String>,
     /// A program that exports symbols for the modules it loads: those modules link against it.
     pub exports: Option<bool>,
+    /// Export every symbol of a Windows DLL (or `exports` program), as CMake's WINDOWS_EXPORT_ALL_SYMBOLS: a .def
+    /// file written from its objects (MSVC's ABI), --export-all-symbols (MinGW); ignored elsewhere.
+    pub export_all: Option<bool>,
     /// Write an export macro header for this library: a path under {gen}, or a table with `path` and `macro`.
     pub export_header: Option<ExportHeaderSpec>,
     /// Targets whose include folders and definitions this one uses without linking them.

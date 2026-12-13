@@ -107,6 +107,8 @@ pub struct Target {
     pub cuda_flags: Vec<String>,
     pub gui: Gui,
     pub exports: bool,
+    /// Every symbol exported (a Windows DLL's or exporting program's): CMake's WINDOWS_EXPORT_ALL_SYMBOLS.
+    pub export_all: bool,
     pub link_depends: Vec<PathBuf>,
     /// DLLs loaded on the first call into them (programs and shared libraries; Windows only).
     pub delay_load: Vec<String>,
@@ -244,6 +246,7 @@ struct Accumulated {
     c_std: Option<String>,
     gui: Option<toml::Value>,
     exports: Option<bool>,
+    export_all: Option<bool>,
     export_header: Option<ExportHeaderSpec>,
     output_prefix: Option<String>,
     output_name: Option<String>,
@@ -393,6 +396,7 @@ impl Target {
             cuda_flags: Vec::new(),
             gui: Gui::Off,
             exports: false,
+            export_all: false,
             link_depends: Vec::new(),
             delay_load: Vec::new(),
             link_language: None,
@@ -783,6 +787,25 @@ impl Target {
             .at(origins.scope(&["gui"]))?
             .unwrap_or(Gui::Off);
         self.exports = settings.exports.unwrap_or(false);
+        self.export_all = settings.export_all.unwrap_or(false);
+
+        // Static and object libraries keep it for when an option makes them shared, as CMake ignores it on them
+        let exporting = match self.kind {
+            Kind::Shared | Kind::Static | Kind::Object => true,
+            kind => kind.is_executable() && self.exports,
+        };
+        if self.export_all && !exporting {
+            let why = match self.kind.is_executable() {
+                true => "exports nothing without `exports = true`",
+                false => "links no binary",
+            };
+            bail_at!(
+                origins.key(&["export-all"]),
+                "invalid-export-all",
+                "export-all: a {} target {why}; it is for shared libraries and programs with `exports = true`",
+                self.kind.name()
+            );
+        }
         self.output_prefix = settings.output_prefix;
         self.output_name = settings.output_name.unwrap_or_else(|| self.name.clone());
         self.output_suffix = settings.output_suffix;
@@ -1187,6 +1210,7 @@ impl Accumulated {
         set_if_some(&mut self.c_std, &spec.c_std);
         set_if_some(&mut self.gui, &spec.gui);
         set_if_some(&mut self.exports, &spec.exports);
+        set_if_some(&mut self.export_all, &spec.export_all);
         set_if_some(&mut self.export_header, &spec.export_header);
         set_if_some(&mut self.output_prefix, &spec.output_prefix);
         set_if_some(&mut self.output_name, &spec.output_name);

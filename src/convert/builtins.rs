@@ -293,10 +293,24 @@ pub struct BuiltinState {
     pub tool_folders: Option<Vec<PathBuf>>,
     /// The `<Package>_FOUND` options optional find_package()s of vcpkg ports became.
     pub package_options: Vec<String>,
+    /// Packages CMake finds with its own find module that become `find` dependencies (no vcpkg.json lists their port),
+    /// by module name (OpenSSL).
+    pub find_modules: HashMap<String, FindRequest>,
     /// Imported programs of found packages (Python3::Interpreter), as the program a command runs.
     pub imported_programs: HashMap<String, String>,
     /// Folders file(MAKE_DIRECTORY) makes at configure time, with where: one nothing else makes is a TODO.
     pub made_folders: Vec<(String, PathBuf)>,
+}
+
+/// A find_package() of a package CMake finds with its own find module, as a `find` dependency.
+#[derive(Debug, Clone)]
+pub struct FindRequest {
+    /// The name find_package() gave (Python3), which `find` takes too.
+    pub package: String,
+    /// <Package>_USE_STATIC_LIBS (OPENSSL_USE_STATIC_LIBS, Boost_USE_STATIC_LIBS) was on.
+    pub static_libraries: bool,
+    /// The install folder <Package>_ROOT or the module's own variable (OPENSSL_ROOT_DIR) named.
+    pub prefix: Option<PathBuf>,
 }
 
 /// Where an optional find_package() finds its package.
@@ -305,6 +319,8 @@ enum PackageSource {
     Project,
     /// A vcpkg port Anvil adds where the package's option is on.
     Port(String),
+    /// A package found as CMake's find module finds it (`find = "ZLIB"`) where the package's option is on.
+    Module,
     /// Nowhere, and why.
     Absent(String),
 }
@@ -462,6 +478,7 @@ impl Interpreter {
             "add_test" => self.command_add_test(&args),
             "gtest_discover_tests" | "gtest_add_tests" => self.command_gtest_tests(&args),
             "add_custom_command" => self.command_add_custom_command(command, &args),
+            "protobuf_generate_cpp" => self.command_protobuf_generate_cpp(command, &args),
             "add_custom_target" => self.command_add_custom_target(&args),
             "add_dependencies" => self.command_add_dependencies(command, &args),
             "generate_export_header" => self.command_generate_export_header(&args),
@@ -1925,11 +1942,25 @@ impl Interpreter {
         let args = qt_args.as_deref().unwrap_or(args);
         let Some(name) = args.first() else { return };
         let required = args.iter().any(|word| word == "REQUIRED");
-        let source = if required {
-            PackageSource::Project
-        } else {
-            self.optional_package_source(name)
+        let module = self.find_module_package(name);
+        let source = match (required, module) {
+            (true, _) => PackageSource::Project,
+            (false, Some(_)) if !SYSTEM_PACKAGES.contains(&name.as_str()) => PackageSource::Module,
+            (false, _) => self.optional_package_source(name),
         };
+        if let Some(module) = module {
+            let request = self.find_request(name, module);
+            self.builtin.find_modules.insert(module.name.to_string(), request);
+
+            // Its programs, which build steps run as the dependency's ({program:protobuf/protoc})
+            for (_, program) in module.programs {
+                let placeholder = format!("{{program:{}/{program}}}", name.to_lowercase());
+                self.builtin.imported_programs.insert(format!("{}::{program}", name.to_lowercase()), placeholder.clone());
+                if module.name == "Protobuf" {
+                    self.set_variable(&format!("{name}_PROTOC_EXECUTABLE"), &placeholder);
+                }
+            }
+        }
 
         let when = self
             .current_condition()
@@ -1949,13 +1980,17 @@ impl Interpreter {
             }
 
             // Found where the user turns it on, as CMake finds it only where it is installed
-            PackageSource::Port(port) => {
+            PackageSource::Port(_) | PackageSource::Module => {
+                let (from, with) = match &source {
+                    PackageSource::Port(port) => (format!("vcpkg port `{port}`"), format!("the port `{port}`")),
+                    _ => ("found as CMake's find module finds it".to_string(), format!("{name} found on the machine")),
+                };
                 let option = format!("{name}_FOUND");
                 let branch = self.current_condition();
                 if self.options.contains_key(&option) {
                     self.widen_option_condition(&option, branch);
                 } else {
-                    let description = format!("Build with the optional package {name} (vcpkg port `{port}`)");
+                    let description = format!("Build with the optional package {name} ({from})");
                     self.options.insert(option.clone(), (false, description));
                     self.cache.insert(option.clone(), "OFF".into());
                     if let Some(branch) = branch {
@@ -1964,7 +1999,7 @@ impl Interpreter {
                     self.builtin.package_options.push(option.clone());
                     self.warn(
                         command,
-                        &format!("find_package({name}){when} is optional: the option {option} stands for it, off as where {name} is not installed; `-o {option}=true` builds with the port `{port}`"),
+                        &format!("find_package({name}){when} is optional: the option {option} stands for it, off as where {name} is not installed; `-o {option}=true` builds with {with}"),
                     );
                 }
                 let upper = format!("{}_FOUND", name.to_uppercase());
@@ -2039,6 +2074,89 @@ impl Interpreter {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// protobuf_generate_cpp(SRCS HDRS [DESCRIPTORS D] [EXPORT_MACRO M] a.proto ...): a protoc step for each file, as
+    /// FindProtobuf adds them, and the generated sources and headers in SRCS and HDRS.
+    fn command_protobuf_generate_cpp(&mut self, command: &Command, args: &[String]) {
+        let [sources_variable, headers_variable, rest @ ..] = args else { return };
+        let mut protos = Vec::new();
+        let mut words = rest.iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "DESCRIPTORS" | "EXPORT_MACRO" => _ = words.next(),
+                _ => protos.push(word.clone()),
+            }
+        }
+
+        // protoc as find_package(Protobuf) found it, else from PATH
+        let protoc = ["Protobuf_PROTOC_EXECUTABLE", "PROTOBUF_PROTOC_EXECUTABLE"]
+            .iter()
+            .find_map(|variable| self.get_variable(variable))
+            .filter(|program| !program.is_empty())
+            .unwrap_or_else(|| "protoc".to_string());
+        let binary = self.get_variable("CMAKE_CURRENT_BINARY_DIR").unwrap_or_default();
+
+        let mut sources = Vec::new();
+        let mut headers = Vec::new();
+        for proto in protos {
+            let path = self.resolve_path(&proto);
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let folder = path.parent().map(slash).unwrap_or_default();
+            let (source, header) = (format!("{binary}/{stem}.pb.cc"), format!("{binary}/{stem}.pb.h"));
+
+            let step = [
+                "OUTPUT", &source, &header, "COMMAND", &protoc, "--cpp_out", &binary, "-I", &folder, &slash(&path), "DEPENDS", &slash(&path), "VERBATIM",
+            ];
+            let step: Vec<String> = step.iter().map(|word| word.to_string()).collect();
+            self.command_add_custom_command(command, &step);
+            sources.push(source);
+            headers.push(header);
+        }
+
+        self.set_variable(sources_variable, &sources.join(";"));
+        self.set_variable(headers_variable, &headers.join(";"));
+    }
+
+    /// The find module package a find_package() names, when it becomes a `find` dependency: Anvil has the module, and
+    /// the project neither lists its port in vcpkg.json nor fetches it.
+    fn find_module_package(&mut self, name: &str) -> Option<&'static crate::find_module::ModulePackage> {
+        let module = crate::find_module::module_package(name).filter(|module| !matches!(module.components, crate::find_module::Components::System(..)))?;
+        let normalized = |text: &str| text.to_lowercase().replace(['-', '_'], "");
+
+        if self.builtin.manifest_ports.is_none() {
+            self.builtin.manifest_ports = Some(manifest_ports(&self.root));
+        }
+        let listed = |port: &String| match module.name {
+            "Boost" => port.starts_with("boost"),
+            _ => module.vcpkg.is_some_and(|wanted| *port == wanted) || normalized(port) == normalized(name),
+        };
+        let in_manifest = self.builtin.manifest_ports.iter().flatten().any(listed);
+        let fetched = self.fetched.keys().any(|fetched| normalized(fetched) == normalized(name));
+
+        (!in_manifest && !fetched).then_some(module)
+    }
+
+    /// What a find_package() of a find module's package asks besides components and version: static libraries
+    /// (<Package>_USE_STATIC_LIBS) and an install folder (<Package>_ROOT, the module's own variables).
+    fn find_request(&self, name: &str, module: &crate::find_module::ModulePackage) -> FindRequest {
+        let names = [name.to_string(), name.to_uppercase(), module.name.to_string(), module.name.to_uppercase()];
+        let static_libraries = names
+            .iter()
+            .filter_map(|name| self.get_variable(&format!("{name}_USE_STATIC_LIBS")))
+            .any(|value| model::constant_truth(&value) == Some(true));
+
+        let variables = names.iter().map(|name| format!("{name}_ROOT")).chain(module.hints.iter().map(|hint| hint.to_string()));
+        let prefix = variables
+            .filter_map(|variable| self.get_variable(&variable))
+            .find(|value| !value.is_empty() && !value.contains("$<"))
+            .map(|value| self.resolve_path(&value));
+
+        FindRequest {
+            package: name.to_string(),
+            static_libraries,
+            prefix,
         }
     }
 

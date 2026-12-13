@@ -122,6 +122,7 @@ fn kind_name(kind: ActionKind) -> &'static str {
         ActionKind::Link => "link",
         ActionKind::Run => "run",
         ActionKind::Copy => "copy",
+        ActionKind::Exports => "exports",
     }
 }
 

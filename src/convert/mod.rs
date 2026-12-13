@@ -607,7 +607,7 @@ endif()
         let toml = conversion.toml;
 
         assert!(toml.contains("ZLIB_FOUND = { default = false"), "{toml}");
-        assert!(toml.contains(r#"zlib = { vcpkg = "zlib", if = "ZLIB_FOUND" }"#), "{toml}");
+        assert!(toml.contains(r#"zlib = { find = "ZLIB", if = "ZLIB_FOUND" }"#), "{toml}");
         assert!(
             toml.contains("[target.app.when.ZLIB_FOUND]\ndefines = [\"HAVE_ZLIB\"]\ndeps = [\"zlib\"]"),
             "{toml}"
@@ -618,6 +618,41 @@ endif()
             "{:?}",
             conversion.warnings
         );
+    }
+
+    #[test]
+    fn find_module_packages_are_found_as_cmake_finds_them_unless_vcpkg_has_them() {
+        let cmake = r#"
+cmake_minimum_required(VERSION 3.20)
+project(modules C)
+set(OPENSSL_USE_STATIC_LIBS ON)
+set(OPENSSL_ROOT_DIR ${CMAKE_SOURCE_DIR}/third_party/openssl)
+find_package(OpenSSL 1.1 REQUIRED COMPONENTS Crypto)
+find_package(CURL REQUIRED COMPONENTS HTTPS)
+find_package(SQLite3 REQUIRED)
+find_package(ZLIB REQUIRED)
+add_executable(app main.c)
+target_link_libraries(app PRIVATE OpenSSL::Crypto CURL::libcurl SQLite::SQLite3 ${ZLIB_LIBRARIES})
+"#;
+        let files = [("CMakeLists.txt", cmake), ("main.c", "int main(void) { return 0; }\n")];
+        let conversion = convert_files("findmodules", &files);
+        let toml = &conversion.toml;
+
+        assert!(
+            toml.contains(r#"openssl = { find = "OpenSSL", components = ["Crypto"], version = "1.1", static = true, prefix = "third_party/openssl" }"#),
+            "{toml}"
+        );
+        assert!(toml.contains(r#"curl = { find = "CURL" }  # find_package(CURL) asks for COMPONENTS HTTPS"#), "{toml}");
+        assert!(toml.contains(r#"sqlite3 = { find = "SQLite3" }"#), "{toml}");
+        assert!(toml.contains(r#"zlib = { find = "ZLIB" }"#), "{toml}");
+        assert!(toml.contains(r#"deps = ["openssl", "curl", "sqlite3", "zlib"]"#), "{toml}");
+
+        // A project that takes them from vcpkg keeps the ports
+        let manifest = r#"{ "name": "modules", "dependencies": ["openssl", "curl", "sqlite3", "zlib"] }"#;
+        let files = [files[0], files[1], ("vcpkg.json", manifest)];
+        let toml = convert_files("findmodulesvcpkg", &files).toml;
+        assert!(!toml.contains("find = "), "{toml}");
+        assert!(toml.contains("openssl = \"vcpkg\"") && toml.contains("zlib = \"vcpkg\""), "{toml}");
     }
 
     #[test]

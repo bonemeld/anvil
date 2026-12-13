@@ -419,6 +419,10 @@ fn target_table(kind: Table) -> Value {
             "exports",
             flag("A program that exports symbols for the modules it loads: those modules link against it."),
         ),
+        (
+            "export-all",
+            flag("Export every symbol of a Windows DLL (or `exports` program) without __declspec(dllexport), as CMake's WINDOWS_EXPORT_ALL_SYMBOLS: Anvil writes a .def file from its objects (MSVC, clang-cl) or links with --export-all-symbols (MinGW). Ignored elsewhere, where symbols are exported unless hidden."),
+        ),
         ("export-header", export_header()),
         (
             "header-deps",
