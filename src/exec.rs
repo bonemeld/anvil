@@ -90,6 +90,7 @@ struct Outcome {
     discovered: Vec<String>,
     started: i64,
     error: Option<String>,
+    warnings: Vec<String>,
 
     // Every input it read, and each output's time stamp (None: missing), measured by the worker
     measured: Vec<Measured>,
@@ -472,6 +473,9 @@ impl Executor<'_> {
                     if !outcome.output.trim().is_empty() {
                         ui::print_block(&outcome.output);
                     }
+                    for warning in &outcome.warnings {
+                        ui::warn(warning);
+                    }
                     release(index, &dependents, &mut waiting_on, &mut ready);
                 } else {
                     summary.failed += 1;
@@ -521,7 +525,16 @@ impl Executor<'_> {
         // A hot-reload module's pointer names the file it is about
         if let Some(hot_module) = &action.hot_module {
             match hot_module.current() {
-                Some(current) if current.is_file() => {}
+                Some(current) if current.is_file() => {
+                    if let Some(newer) = hot_module.newer_than_pointer() {
+                        return Some(format!(
+                            "{} names {}, not the newer {}",
+                            file_name(&hot_module.pointer),
+                            file_name(&current),
+                            file_name(&newer)
+                        ));
+                    }
+                }
                 Some(current) => return Some(format!("{} does not exist", file_name(&current))),
                 None => return Some(format!("{} names no file", file_name(&hot_module.pointer))),
             }
@@ -786,6 +799,7 @@ fn run_action(index: usize, action: &Action, low_priority: bool) -> Outcome {
         discovered: Vec::new(),
         started,
         error: None,
+        warnings: Vec::new(),
         measured: Vec::new(),
         output_mtimes: Vec::new(),
     };
@@ -907,12 +921,15 @@ fn run_action(index: usize, action: &Action, low_priority: bool) -> Outcome {
             outcome.error = Some(format!("{}: the link wrote no {}", action.description, binary.display()));
             return outcome;
         }
-        if let Err(error) = hot_module.point_at(version) {
-            outcome.success = false;
-            outcome.error = Some(format!("{}: {error:#}", action.description));
-            return outcome;
+        // A pointer a program will not let go of leaves the link built, and the next build links again
+        let previous = hot_module.pointed_version();
+        match hot_module.point_at(version) {
+            Ok(()) => hot_module.remove_old_versions(version, previous),
+            Err(error) => outcome.warnings.push(format!(
+                "{error:#}; it still names the last version, not {}, until a build after it is let go",
+                file_name(binary)
+            )),
         }
-        hot_module.remove_old_versions(version);
     }
 
     // Headers it read

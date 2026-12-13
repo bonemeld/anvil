@@ -3,6 +3,8 @@
 //! file beside the normal one (game.dll.hot) names the current file, for the program that loads it.
 
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,9 +19,9 @@ const POINTER_EXTENSION: &str = "hot";
 const COMPANION_EXTENSIONS: &[&str] = &["pdb", "ilk"];
 
 // Tries at replacing the pointer while a program reads it (Windows refuses to replace a file opened without sharing
-// its deletion), a few milliseconds apart
-const POINTER_WRITE_ATTEMPTS: usize = 50;
-const POINTER_WRITE_PAUSE: Duration = Duration::from_millis(20);
+// its deletion, as fopen and std::ifstream open it), a few milliseconds apart; then it is rewritten in place
+const POINTER_REPLACE_ATTEMPTS: usize = 15;
+const POINTER_REPLACE_PAUSE: Duration = Duration::from_millis(20);
 
 /// A hot-reload link's files: the normal file name (game.dll), which only names the others, and its pointer file.
 #[derive(Debug, Clone)]
@@ -39,7 +41,7 @@ impl HotModule {
     /// The number the next link takes: above the pointer's and every version's in the folder, so no number is used
     /// twice (a program's loader caches a module by its path).
     pub fn next_version(&self) -> u64 {
-        let pointed = std::fs::read_to_string(&self.pointer).ok().and_then(|name| self.version_of(name.trim()));
+        let pointed = self.pointed_version();
         let found = self.folder_entries().iter().filter_map(|name| self.version_of(name)).max();
 
         pointed.max(found).unwrap_or(0) + 1
@@ -48,6 +50,21 @@ impl HotModule {
     /// The file of version `version` (game.7.dll).
     pub fn versioned(&self, version: u64) -> PathBuf {
         self.binary.with_file_name(versioned_name(&self.file_name(), &version.to_string()))
+    }
+
+    /// The newest version's file when it is newer than the one the pointer names: a link whose pointer could not be
+    /// written, which the next build makes again.
+    pub fn newer_than_pointer(&self) -> Option<PathBuf> {
+        let pointed = self.pointed_version();
+        let binary_names = self.folder_entries().into_iter().filter(|name| self.is_binary(name));
+        let newest = binary_names.filter_map(|name| self.version_of(&name)).max()?;
+
+        (Some(newest) > pointed).then(|| self.versioned(newest))
+    }
+
+    /// The number of the version the pointer names.
+    pub fn pointed_version(&self) -> Option<u64> {
+        self.version_of(std::fs::read_to_string(&self.pointer).ok()?.trim())
     }
 
     /// The file the pointer names, when it names one.
@@ -62,34 +79,60 @@ impl HotModule {
     }
 
     /// Points the pointer file at version `version`: written beside it, then renamed over it, so a program never reads
-    /// half of it.
+    /// half of it. A program holding it open without sharing its deletion (fopen, std::ifstream) has it rewritten in
+    /// place instead, once it held it a few hundred milliseconds.
     pub fn point_at(&self, version: u64) -> Result<()> {
         let name = versioned_name(&self.file_name(), &version.to_string());
+        let text = format!("{name}\n");
         let temporary = self.pointer.with_extension(format!("{POINTER_EXTENSION}.tmp{}", std::process::id()));
-        std::fs::write(&temporary, format!("{name}\n")).with_context(|| format!("writing {}", temporary.display()))?;
+        std::fs::write(&temporary, &text).with_context(|| format!("writing {}", temporary.display()))?;
 
+        // Replaced whole
         let mut attempt = 1;
-        loop {
+        let refused = loop {
             match std::fs::rename(&temporary, &self.pointer) {
                 Ok(()) => return Ok(()),
-                Err(_) if attempt < POINTER_WRITE_ATTEMPTS => {
+                Err(_) if attempt < POINTER_REPLACE_ATTEMPTS => {
                     attempt += 1;
-                    std::thread::sleep(POINTER_WRITE_PAUSE);
+                    std::thread::sleep(POINTER_REPLACE_PAUSE);
                 }
-                Err(error) => {
-                    let _ = std::fs::remove_file(&temporary);
-                    return Err(error).with_context(|| format!("replacing {}", self.pointer.display()));
-                }
+                Err(error) => break error,
             }
-        }
+        };
+        let _ = std::fs::remove_file(&temporary);
+
+        // Else rewritten where it is, which a reader sharing writing allows: the line is written at once, and never
+        // shorter than the last (the number only grows)
+        let rewrite = || -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&self.pointer)?;
+            file.write_all(text.as_bytes())?;
+            file.set_len(text.len() as u64)
+        };
+        rewrite().map_err(|error| {
+            anyhow::anyhow!(
+                "{} is held open by a program that lets Anvil neither replace it ({refused}) nor write it ({error})",
+                self.pointer.display()
+            )
+        })
     }
 
-    /// Deletes the versions before the previous one (`current` - 1 stays: a program that just read the pointer may be
-    /// loading it). A file that cannot be deleted (a loaded module, a PDB a debugger holds) is left for the next link.
-    pub fn remove_old_versions(&self, current: u64) {
+    /// Deletes the versions before the previous one (`current` - 1 stays, and `previous`, the one the pointer named
+    /// before: a program that just read the pointer may be loading it). A version whose binary cannot be deleted (a loaded module) keeps its PDB too, for a debugger that
+    /// attaches later; a file that cannot be deleted is left for the next link.
+    pub fn remove_old_versions(&self, current: u64, previous: Option<u64>) {
         let folder = self.binary.parent().unwrap_or(Path::new(""));
-        for name in self.stale_names(&self.folder_entries(), current) {
-            let _ = std::fs::remove_file(folder.join(name));
+        let entries = self.folder_entries();
+        let stale = self.stale_names(&entries, current, previous);
+        let versions: BTreeSet<u64> = stale.iter().filter_map(|name| self.version_of(name)).collect();
+
+        for version in versions {
+            let binary = self.versioned(version);
+            if binary.exists() && std::fs::remove_file(&binary).is_err() {
+                continue;
+            }
+            for name in stale.iter().filter(|name| self.version_of(name) == Some(version)) {
+                let _ = std::fs::remove_file(folder.join(name));
+            }
         }
     }
 
@@ -107,11 +150,14 @@ impl HotModule {
         files
     }
 
-    /// The names among `names` of versions below `current` - 1.
-    fn stale_names<'n>(&self, names: &'n [String], current: u64) -> Vec<&'n str> {
+    /// The names among `names` of versions below `current` - 1, but `previous`.
+    fn stale_names<'n>(&self, names: &'n [String], current: u64, previous: Option<u64>) -> Vec<&'n str> {
         names
             .iter()
-            .filter(|name| self.version_of(name).is_some_and(|version| version + 1 < current))
+            .filter(|name| {
+                self.version_of(name)
+                    .is_some_and(|version| version + 1 < current && Some(version) != previous)
+            })
             .map(String::as_str)
             .collect()
     }
@@ -132,6 +178,12 @@ impl HotModule {
         }
 
         number.parse().ok()
+    }
+
+    /// A version's binary (game.7.dll), not its PDB.
+    fn is_binary(&self, name: &str) -> bool {
+        self.version_of(name)
+            .is_some_and(|version| versioned_name(&self.file_name(), &version.to_string()) == name)
     }
 
     fn file_name(&self) -> String {
@@ -234,8 +286,11 @@ mod tests {
         .map(String::from)
         .to_vec();
 
-        assert_eq!(game.stale_names(&names, 4), ["game.1.dll", "game.1.pdb", "game.2.dll"]);
-        assert_eq!(game.stale_names(&names, 2), Vec::<&str>::new());
+        assert_eq!(game.stale_names(&names, 4, Some(3)), ["game.1.dll", "game.1.pdb", "game.2.dll"]);
+        assert_eq!(game.stale_names(&names, 2, Some(1)), Vec::<&str>::new());
+
+        // The version the pointer named before a link that failed to point it elsewhere stays too
+        assert_eq!(game.stale_names(&names, 4, Some(1)), ["game.2.dll"]);
     }
 
     #[test]
@@ -255,11 +310,15 @@ mod tests {
         assert_eq!(game.current(), Some(folder.join("game.4.dll")));
         assert_eq!(std::fs::read_to_string(&game.pointer).unwrap(), "game.4.dll\n");
 
-        // Cleaning: the versions before the previous one, then everything
+        // A newer binary than the pointer's is a link whose pointer was not written; a lone PDB is not
+        assert_eq!(game.newer_than_pointer(), None);
         for version in [8, 9] {
             std::fs::write(game.versioned(version), "").unwrap();
         }
-        game.remove_old_versions(10);
+        assert_eq!(game.newer_than_pointer(), Some(folder.join("game.9.dll")));
+
+        // Cleaning: the versions before the previous one, then everything
+        game.remove_old_versions(10, Some(9));
         assert!(!folder.join("game.8.dll").exists());
         assert!(folder.join("game.9.dll").exists() && folder.join("game.9.pdb").exists());
         let mut all = game.all_files();
@@ -267,5 +326,62 @@ mod tests {
         assert_eq!(all, [folder.join("game.9.dll"), folder.join("game.9.pdb"), folder.join("game.dll.hot")]);
 
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A file opened as a loaded DLL or a C runtime's fopen holds it: no sharing of its deletion (Windows).
+    #[cfg(windows)]
+    fn hold(file: &Path, share_mode: u32) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(share_mode).open(file).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_version_keeps_its_pdb_and_a_held_pointer_is_rewritten() {
+        const SHARE_READ: u32 = 1;
+        const SHARE_WRITE: u32 = 2;
+
+        let folder = std::env::temp_dir().join(format!("anvil_hot_reload_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let game = HotModule::new(&folder.join("game.dll"));
+
+        // Version 1 still loaded keeps its PDB; version 2, released, goes whole
+        for version in [1, 2, 3, 4] {
+            std::fs::write(game.versioned(version), "").unwrap();
+            std::fs::write(folder.join(format!("game.{version}.pdb")), "").unwrap();
+        }
+        let loaded = hold(&game.versioned(1), SHARE_READ);
+        game.remove_old_versions(4, Some(3));
+        assert!(folder.join("game.1.dll").exists() && folder.join("game.1.pdb").exists());
+        assert!(!folder.join("game.2.dll").exists() && !folder.join("game.2.pdb").exists());
+        drop(loaded);
+        game.remove_old_versions(4, Some(3));
+        assert!(!folder.join("game.1.dll").exists() && !folder.join("game.1.pdb").exists());
+
+        // A pointer held open as fopen holds it is rewritten where it is
+        game.point_at(9).unwrap();
+        let reader = hold(&game.pointer, SHARE_READ | SHARE_WRITE);
+        game.point_at(10).unwrap();
+        assert_eq!(std::fs::read_to_string(&game.pointer).unwrap(), "game.10.dll\n");
+        drop(reader);
+
+        // One held without sharing writing either cannot be pointed elsewhere, and says so
+        let reader = hold(&game.pointer, SHARE_READ);
+        let error = game.point_at(11).unwrap_err().to_string();
+        assert!(error.contains("held open by a program"), "{error}");
+        drop(reader);
+        assert_eq!(std::fs::read_to_string(&game.pointer).unwrap(), "game.10.dll\n");
+        assert_eq!(file_names(&folder).iter().filter(|name| name.contains(".tmp")).count(), 0);
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(windows)]
+    fn file_names(folder: &Path) -> Vec<String> {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
     }
 }

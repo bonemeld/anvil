@@ -6320,6 +6320,23 @@ fn hold_exclusively(file: &Path) -> std::fs::File {
         .unwrap_or_else(|error| panic!("opening {}: {error}", file.display()))
 }
 
+#[cfg(windows)]
+const SHARE_READ: u32 = 1;
+#[cfg(windows)]
+const SHARE_WRITE: u32 = 2;
+
+/// Opens a file to read it, sharing only what `share_mode` names (Windows).
+#[cfg(windows)]
+fn hold_sharing(file: &Path, share_mode: u32) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .open(file)
+        .unwrap_or_else(|error| panic!("opening {}: {error}", file.display()))
+}
+
 fn hot_reload(toolchain: &str, test: &str) {
     use std::io::BufRead;
 
@@ -6358,7 +6375,8 @@ fn hot_reload(toolchain: &str, test: &str) {
     });
     assert_eq!(next_line(&lines, "first load"), format!("{} 1", version(1)));
 
-    // Edited and linked again while it is loaded (and its PDB held as a debugger holds it): version 2
+    // Edited and linked again twice while it is loaded (its PDB held as a debugger holds it, then let go): versions 2
+    // and 3. Version 1, still loaded, keeps its PDB.
     #[cfg(windows)]
     let held_pdb = Some(folder.join(format!("{stem}.1.pdb")))
         .filter(|pdb| pdb.is_file())
@@ -6368,30 +6386,65 @@ fn hot_reload(toolchain: &str, test: &str) {
     run.success();
     assert_eq!(run.linked(), 1, "{}", run.output());
     assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(2));
-    if toolchain != "gcc" && cfg!(windows) {
+    let has_pdb = toolchain != "gcc" && cfg!(windows);
+    if has_pdb {
         assert!(folder.join(format!("{stem}.2.pdb")).is_file(), "{:?}", file_names(&folder));
+    }
+    #[cfg(windows)]
+    drop(held_pdb);
+    project.edit("game/game.c", "return 2;", "return 3;");
+    project.anvil(&["build", "--toolchain", toolchain]).success();
+    assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(3));
+    if cfg!(windows) {
+        let names = file_names(&folder);
+        assert!(names.contains(&version(1)), "{names:?}");
+        assert_eq!(names.contains(&format!("{stem}.1.pdb")), has_pdb, "{names:?}");
     }
 
     // The program loads the new version and sees the change
     std::fs::write(&go, "").unwrap();
-    assert_eq!(next_line(&lines, "second load"), format!("{} 2", version(2)));
+    assert_eq!(next_line(&lines, "second load"), format!("{} 3", version(3)));
     assert!(program.wait().unwrap().success());
-    #[cfg(windows)]
-    drop(held_pdb);
 
-    // Nothing to do after; the next link removes version 1, now released, and keeps version 2
+    // Nothing to do after; the next link removes versions 1 and 2, now released, and keeps version 3
     project.anvil(&["build", "--toolchain", toolchain]).success().up_to_date();
-    project.edit("game/game.c", "return 2;", "return 3;");
-    project.anvil(&["build", "--toolchain", toolchain]).success();
-    assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(3));
-    let names = file_names(&folder);
-    assert!(!names.iter().any(|name| name.starts_with(&format!("{stem}.1."))), "{names:?}");
-    assert!(names.contains(&version(2)) && names.contains(&version(3)), "{names:?}");
-
-    // A versioned file gone missing is built again, under a new number
-    std::fs::remove_file(folder.join(version(3))).unwrap();
+    project.edit("game/game.c", "return 3;", "return 4;");
     project.anvil(&["build", "--toolchain", toolchain]).success();
     assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(4));
+    let names = file_names(&folder);
+    for gone in [1, 2] {
+        assert!(!names.iter().any(|name| name.starts_with(&format!("{stem}.{gone}."))), "{names:?}");
+    }
+    assert!(names.contains(&version(3)) && names.contains(&version(4)), "{names:?}");
+
+    // A versioned file gone missing is built again, under a new number
+    std::fs::remove_file(folder.join(version(4))).unwrap();
+    project.anvil(&["build", "--toolchain", toolchain]).success();
+    assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(5));
+
+    // A pointer a program holds open as fopen does (no sharing of its deletion) is rewritten where it is; one it holds
+    // without sharing writing either is a warning, and the next build links again
+    #[cfg(windows)]
+    {
+        let reader = hold_sharing(&pointer, SHARE_READ | SHARE_WRITE);
+        project.edit("game/game.c", "return 4;", "return 5;");
+        project.anvil(&["build", "--toolchain", toolchain]).success();
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(6));
+        drop(reader);
+
+        let reader = hold_sharing(&pointer, SHARE_READ);
+        project.edit("game/game.c", "return 5;", "return 6;");
+        let run = project.anvil(&["build", "--toolchain", toolchain]);
+        run.success();
+        assert!(run.output().contains("held open by a program"), "{}", run.output());
+        drop(reader);
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(6));
+        let run = project.anvil(&["build", "--toolchain", toolchain]);
+        run.success();
+        assert_eq!(run.linked(), 1, "{}", run.output());
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap().trim(), version(8));
+        project.anvil(&["build", "--toolchain", toolchain]).success().up_to_date();
+    }
 
     // `clean game` removes every version and the pointer
     project.anvil(&["clean", "game", "--toolchain", toolchain]).success();
