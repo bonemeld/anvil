@@ -184,6 +184,9 @@ pub struct TargetSpec {
     pub cuda_flags: Option<Vec<String>>,
     pub std: Option<String>,
     pub c_std: Option<String>,
+    /// Build the standard library's modules (`import std;`, `import std.compat;`) for this target's flags; its
+    /// dependents get them too.
+    pub import_std: Option<bool>,
     /// Windows GUI program: true for one entered through WinMain (CMake's WIN32), "main" for one with main().
     pub gui: Option<toml::Value>,
     pub output_name: Option<String>,
@@ -321,6 +324,8 @@ pub struct FileRule {
     pub warnings: Option<String>,
     pub arch: Option<String>,
     pub opt: Option<toml::Value>,
+    /// The files are C++20 module units (interfaces or partitions) whatever their extension.
+    pub module: Option<bool>,
 }
 
 /// A build step: code generation, shader compilation, copying.

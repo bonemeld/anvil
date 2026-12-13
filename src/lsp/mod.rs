@@ -51,7 +51,7 @@ const REQUEST_CANCELLED: i32 = -32800;
 const REQUEST_FAILED: i32 = -32803;
 
 // Source files whose creation or deletion changes what globs match
-const SOURCE_GLOB: &str = "**/*.{c,cc,cpp,cxx,c++,cu,h,hh,hpp,hxx,inl,ipp,rc,asm,s,S}";
+const SOURCE_GLOB: &str = "**/*.{c,cc,cpp,cxx,c++,cu,cppm,ixx,ccm,cxxm,c++m,mpp,h,hh,hpp,hxx,inl,ipp,rc,asm,s,S}";
 
 /// Runs the server until the client says `exit`: 0 after a `shutdown`, 1 otherwise.
 pub fn run(verbose: bool) -> anyhow::Result<i32> {

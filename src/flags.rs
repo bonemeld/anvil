@@ -365,6 +365,126 @@ impl Toolchain {
         args
     }
 
+    // C++20 modules
+
+    /// Turns `compile_args` into a scanned compile's (crate::modules): a module unit's source compiles as one and
+    /// writes its BMI (`bmi`: cl's /ifcOutput, clang's -x c++-module and -fmodule-output, gcc's -x c++ and the mapper's
+    /// entry), and gcc's compiles read their mapper file. cl's unit kind and the BMIs read come from the module map.
+    pub fn add_module_args(&self, args: &mut Vec<String>, source: &Path, bmi: Option<&Path>, mapper: Option<&Path>) {
+        let mut extra: Vec<String> = Vec::new();
+        match (self.family, bmi) {
+            (Family::Msvc, Some(bmi)) => extra.extend(["/ifcOutput".into(), path_text(bmi)]),
+            (Family::Clang | Family::ClangCl, Some(bmi)) => extra.push(format!("-fmodule-output={}", path_text(bmi))),
+            (Family::Gcc, _) => {
+                extra.push("-fmodules-ts".into());
+                extra.extend(mapper.map(|mapper| format!("-fmodule-mapper={}", path_text(mapper))));
+            }
+            _ => {}
+        }
+        let marker = if self.family.is_msvc_style() { "/c" } else { "-c" };
+        let position = args.iter().position(|argument| argument == marker).unwrap_or(args.len());
+        args.splice(position..position, extra);
+
+        // The source as a module unit: clang and gcc do not know the extensions, clang-cl's /Tp makes no BMI
+        if bmi.is_none() {
+            return;
+        }
+        let source_text = path_text(source);
+        let language = match self.family {
+            Family::Msvc => return,
+            Family::Gcc => "c++",
+            Family::Clang | Family::ClangCl => "c++-module",
+        };
+        let tp = format!("/Tp{source_text}");
+        if let Some(position) = args.iter().rposition(|argument| *argument == source_text || *argument == tp) {
+            args.splice(position..=position, ["-x".to_string(), language.to_string(), source_text]);
+        }
+    }
+
+    /// The command scanning one source for the modules it provides and imports (P1689 written to `scan_file`): the
+    /// program, its arguments, and where the header list it writes comes from.
+    pub fn scan_command(
+        &self,
+        spec: &CompileSpec,
+        source: &Path,
+        object: &Path,
+        scan_file: &Path,
+        deps_file: &Path,
+        module_unit: bool,
+    ) -> (PathBuf, Vec<String>, DepsFormat) {
+        let flags = self.compile_flags(spec);
+        let source_text = path_text(source);
+        let scanner = self.module_scanner.clone().unwrap_or_default();
+        let scanner_args = || {
+            vec![
+                "-format=p1689".to_string(),
+                "-o".into(),
+                path_text(scan_file),
+                "--".into(),
+                path_text(&self.cxx),
+            ]
+        };
+        let module_source = |args: &mut Vec<String>, other: String| match module_unit {
+            true => args.extend(["-x".into(), "c++-module".into(), source_text.clone()]),
+            false => args.push(other),
+        };
+
+        match self.family {
+            // cl writes the scan and the header list in one run, and no object
+            Family::Msvc => {
+                let mut args = flags;
+                args.extend([
+                    "/scanDependencies".into(),
+                    path_text(scan_file),
+                    "/sourceDependencies".into(),
+                    path_text(deps_file),
+                ]);
+                args.extend(["/c".into(), format!("/Fo{}", path_text(object)), format!("/Tp{source_text}")]);
+                (self.cxx.clone(), args, DepsFormat::MsvcJson(deps_file.to_path_buf()))
+            }
+            Family::ClangCl => {
+                let mut args = scanner_args();
+                args.extend(flags);
+                args.extend(["/clang:-MD".into(), format!("/clang:-MF{}", path_text(deps_file)), "/c".into()]);
+                args.push(format!("/Fo{}", path_text(object)));
+                module_source(&mut args, format!("/Tp{source_text}"));
+                (scanner, args, DepsFormat::Make(deps_file.to_path_buf()))
+            }
+            Family::Clang => {
+                let mut args = scanner_args();
+                args.extend(flags);
+                args.extend(["-MD".into(), "-MF".into(), path_text(deps_file), "-c".into()]);
+                module_source(&mut args, source_text.clone());
+                args.extend(["-o".into(), path_text(object)]);
+                (scanner, args, DepsFormat::Make(deps_file.to_path_buf()))
+            }
+            // gcc preprocesses (the output goes nowhere) and writes the scan beside the header list
+            Family::Gcc => {
+                let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+                let mut args = flags;
+                args.extend(["-fmodules-ts".into(), "-E".into(), "-x".into(), "c++".into(), source_text]);
+                args.extend(["-MT".into(), path_text(scan_file), "-MD".into(), "-MF".into(), path_text(deps_file)]);
+                args.extend([
+                    "-fdeps-format=p1689r5".into(),
+                    format!("-fdeps-file={}", path_text(scan_file)),
+                    format!("-fdeps-target={}", path_text(object)),
+                    "-o".into(),
+                    null.into(),
+                ]);
+                (self.cxx.clone(), args, DepsFormat::Make(deps_file.to_path_buf()))
+            }
+        }
+    }
+
+    /// The BMI file extension: cl's .ifc, clang's .pcm, gcc's .gcm.
+    pub fn bmi_extension(&self) -> &'static str {
+        match self.family {
+            Family::Msvc => "ifc",
+            Family::Clang | Family::ClangCl => "pcm",
+            Family::Gcc => "gcm",
+        }
+    }
+
     /// Every compile flag except the source, output and dependency arguments.
     pub fn compile_flags(&self, spec: &CompileSpec) -> Vec<String> {
         let mut flags = self.compile_target_flags.clone();

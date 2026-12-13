@@ -10,7 +10,7 @@ use std::process::Command;
 
 // Bump when the cached Toolchain layout changes (it is part of the cache file's name, so Anvils of different
 // versions sharing the cache folder do not overwrite each other's detections)
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 
 const PROBE_SOURCE: &str = "int main() { return 0; }\n";
 
@@ -61,6 +61,11 @@ pub struct Toolchain {
     /// clang and clang-cl for the MSVC ABI: the folder of their AddressSanitizer runtime, as the compiler finds it.
     pub sanitizer_runtime_dir: Option<PathBuf>,
 
+    /// clang and clang-cl: LLVM's dependency scanner of the same version, which C++20 modules need (crate::modules).
+    pub module_scanner: Option<PathBuf>,
+    /// Apple's clang (Xcode's), whose version numbers are Apple's own.
+    pub apple_clang: bool,
+
     /// Windows programs with the MSVC ABI (cl, clang-cl, clang for *-windows-msvc), not MinGW's.
     msvc_abi: bool,
 
@@ -68,6 +73,15 @@ pub struct Toolchain {
     cache_version: u32,
     compiler_mtime: i64,
     vc_tools_version: Option<String>,
+}
+
+/// The standard library's module sources a toolchain builds `import std;` from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StdSources {
+    pub std: PathBuf,
+    pub compat: PathBuf,
+    /// Folders their includes need (a library manifest's `system-include-directories`).
+    pub include_dirs: Vec<PathBuf>,
 }
 
 /// The compiler the CXX (and CC) environment variables name.
@@ -234,6 +248,230 @@ impl Toolchain {
     /// Builds programs for Windows.
     pub fn targets_windows(&self) -> bool {
         self.platform.os == Os::Windows
+    }
+
+    /// Whether it builds C++20 named modules: an error naming what is too old or missing.
+    pub fn check_modules(&self) -> Result<()> {
+        let program = slash(&self.cxx);
+        let version = &self.version;
+
+        match self.family {
+            Family::Msvc if !self.version_at_least(&[19, 34]) => {
+                bail!("C++20 modules need MSVC 19.34 (toolset 14.34, Visual Studio 2022 17.4) or later; this is MSVC {version} ({program})")
+            }
+            Family::ClangCl if !self.version_at_least(&[19, 1]) => {
+                bail!("C++20 modules need clang-cl 19.1 or later; this is clang-cl {version} ({program})")
+            }
+            Family::Clang if !self.apple_clang && !self.version_at_least(&[17]) => {
+                bail!("C++20 modules need clang 17 or later; this is clang {version} ({program})")
+            }
+            Family::Gcc if !self.version_at_least(&[14]) => {
+                bail!("C++20 modules need GCC 14 or later; this is GCC {version} ({program})")
+            }
+            Family::Clang | Family::ClangCl if self.module_scanner.is_none() => {
+                let name = self.cxx.file_name().unwrap_or_default().to_string_lossy();
+                let major = version.split('.').next().unwrap_or_default();
+                let install = match self.platform.os {
+                    _ if self.apple_clang => format!(
+                        "Apple clang {version} comes without it: install LLVM (brew install llvm) and build with its clang++ (CXX=$(brew --prefix llvm)/bin/clang++)"
+                    ),
+                    _ if cfg!(windows) => "install LLVM (it has clang-scan-deps.exe) or Visual Studio's \"C++ Clang tools\", then run `anvil toolchains --refresh`".to_string(),
+                    _ => format!("install clang-tools-{major} (or your LLVM's clang-scan-deps), then run `anvil toolchains --refresh`"),
+                };
+                bail!("C++20 modules need clang-scan-deps, which was not found beside {name} ({program}); {install}")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether it builds the standard library's modules for `standard` (a normalized C++ standard).
+    pub fn check_import_std(&self, standard: &str) -> Result<()> {
+        let program = slash(&self.cxx);
+        let version = &self.version;
+        let minor = version.split('.').nth(1).unwrap_or_default();
+
+        match self.family {
+            Family::Msvc if !self.version_at_least(&[19, 36]) => {
+                bail!("import-std needs MSVC 19.36 (toolset 14.36) or later; this is MSVC {version} ({program})")
+            }
+            Family::Msvc if standard.ends_with("20") && !self.version_at_least(&[19, 38]) => bail!(
+                "import-std: MSVC {version} (toolset 14.{minor}) offers import std only with std = \"c++23\" or later (c++20 needs 19.38, Visual Studio 2022 17.8)"
+            ),
+            Family::Clang if !self.apple_clang && !self.version_at_least(&[18, 1, 2]) => {
+                bail!("import-std needs clang 18.1.2 or later; this is clang {version} ({program})")
+            }
+            Family::Gcc if !self.version_at_least(&[15]) => {
+                bail!("import-std needs GCC 15 or later (the first with libstdc++'s std module); this is GCC {version} ({program})")
+            }
+            Family::Gcc if self.platform.os == Os::Macos && !self.version_at_least(&[16]) => {
+                bail!("import-std needs GCC 16 or later on macOS; this is GCC {version} ({program})")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The standard library's module sources (std and std.compat) for compiles with `flags` (a clang's -stdlib= picks
+    /// the library): MSVC's modules.json (cl, clang-cl, clang for the MSVC ABI), libc++'s manifest, or libstdc++'s
+    /// (bits/std.cc when its manifest is missing or broken). Remembered per compiler and flags.
+    pub fn std_sources(&self, flags: &[String]) -> Result<StdSources> {
+        let library_flags: Vec<String> = flags
+            .iter()
+            .filter(|flag| flag.starts_with("-stdlib=") || flag.starts_with("--gcc-toolchain=") || flag.starts_with("--sysroot="))
+            .cloned()
+            .collect();
+
+        // Remembered by compiler, its time stamp and the flags that pick the library
+        let cache_file = util::user_data_dir().join("std-modules.json");
+        let key = format!("{}|{:?}|{:?}", util::path_key(&self.cxx), self.compile_target_flags, library_flags);
+        let mtime = util::mtime(&self.cxx).unwrap_or(0);
+        let mut known: std::collections::HashMap<String, (i64, StdSources)> = std::fs::read_to_string(&cache_file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if let Some((known_mtime, sources)) = known.get(&key) {
+            if *known_mtime == mtime && sources.std.is_file() && sources.compat.is_file() {
+                return Ok(sources.clone());
+            }
+        }
+
+        let sources = if self.is_msvc_abi() {
+            self.msvc_std_sources()?
+        } else if self.family == Family::Clang {
+            self.libcxx_std_sources(&library_flags)?
+        } else {
+            self.libstdcxx_std_sources()?
+        };
+
+        // A cache that cannot be written only costs the next build a query
+        known.insert(key, (mtime, sources.clone()));
+        if let Ok(text) = serde_json::to_string_pretty(&known) {
+            let _ = util::write_atomic(&cache_file, text.as_bytes());
+        }
+
+        Ok(sources)
+    }
+
+    /// Whether the version is at least `wanted` (major, then minor, then patch).
+    fn version_at_least(&self, wanted: &[u32]) -> bool {
+        let numbers: Vec<u32> = self.version.split('.').map(|number| number.parse().unwrap_or(0)).collect();
+
+        for (position, wanted_number) in wanted.iter().enumerate() {
+            let number = numbers.get(position).copied().unwrap_or(0);
+            if number != *wanted_number {
+                return number > *wanted_number;
+            }
+        }
+
+        true
+    }
+
+    /// MSVC's std.ixx and std.compat.ixx: modules/modules.json beside the include folder of its STL.
+    fn msvc_std_sources(&self) -> Result<StdSources> {
+        let include = environment_value(&self.env, "INCLUDE").unwrap_or_default();
+        let folders: Vec<PathBuf> = std::env::split_paths(&include).filter(|folder| !folder.as_os_str().is_empty()).collect();
+
+        for folder in &folders {
+            let Some(modules) = folder.parent().map(|parent| parent.join("modules")) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(modules.join("modules.json")) else {
+                continue;
+            };
+            let manifest: serde_json::Value =
+                serde_json::from_str(&text).with_context(|| format!("reading {}", slash(&modules.join("modules.json"))))?;
+            let sources: Vec<PathBuf> = manifest["module-sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|source| source.as_str())
+                .map(|source| modules.join(source))
+                .collect();
+            let find = |name: &str| sources.iter().find(|source| source.file_name().is_some_and(|file| file == name)).cloned();
+            if let (Some(std), Some(compat)) = (find("std.ixx"), find("std.compat.ixx")) {
+                return Ok(StdSources {
+                    std,
+                    compat,
+                    include_dirs: Vec::new(),
+                });
+            }
+        }
+
+        bail!(
+            "import-std: this MSVC has no standard library modules (no modules/modules.json naming std.ixx beside its include folders); update Visual Studio 2022 to 17.5 or later"
+        )
+    }
+
+    /// libc++'s std.cppm and std.compat.cppm, from the manifest clang prints.
+    fn libcxx_std_sources(&self, library_flags: &[String]) -> Result<StdSources> {
+        let major = self.version.split('.').next().unwrap_or_default().to_string();
+        let output = Command::new(&self.cxx)
+            .args(&self.compile_target_flags)
+            .args(library_flags)
+            .arg("-print-library-module-manifest-path")
+            .envs(self.env.iter().cloned())
+            .output()
+            .with_context(|| format!("running {}", slash(&self.cxx)))?;
+        let printed = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+
+        if !printed.is_file() {
+            let uses_libcxx = library_flags.iter().any(|flag| flag == "-stdlib=libc++");
+            match () {
+                _ if self.apple_clang => bail!(
+                    "import-std: Apple clang {} ships no standard library modules (libc++'s std.cppm); install LLVM (brew install llvm) and build with its clang++ (CXX=$(brew --prefix llvm)/bin/clang++)",
+                    self.version
+                ),
+                _ if !uses_libcxx => bail!(
+                    "import-std: clang {major} has std modules only with libc++: add \"-stdlib=libc++\" to the target's flags and link-flags (with libc++-{major}-dev installed), or use GCC 15 or later"
+                ),
+                _ => bail!(
+                    "import-std: clang {major} has no standard library modules here (no libc++ module manifest); install libc++-{major}-dev"
+                ),
+            }
+        }
+
+        let text = std::fs::read_to_string(&printed).with_context(|| format!("reading {}", slash(&printed)))?;
+        library_manifest_sources(&text, printed.parent().unwrap_or(Path::new(""))).with_context(|| format!("reading {}", slash(&printed)))
+    }
+
+    /// libstdc++'s bits/std.cc and bits/std.compat.cc: from its manifest, or beside its headers when the manifest is
+    /// missing or names files that are not there (Ubuntu's before 26.04).
+    fn libstdcxx_std_sources(&self) -> Result<StdSources> {
+        let output = Command::new(&self.cxx)
+            .args(&self.compile_target_flags)
+            .arg("-print-file-name=libstdc++.modules.json")
+            .output()
+            .with_context(|| format!("running {}", slash(&self.cxx)))?;
+        let printed = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if printed.is_absolute() && printed.is_file() {
+            let text = std::fs::read_to_string(&printed).unwrap_or_default();
+            if let Ok(sources) = library_manifest_sources(&text, printed.parent().unwrap_or(Path::new(""))) {
+                if sources.std.is_file() && sources.compat.is_file() {
+                    return Ok(sources);
+                }
+            }
+        }
+
+        // <prefix>/include/c++/<major or version>/bits
+        let prefix = self.cxx.parent().and_then(Path::parent).unwrap_or(Path::new("/usr"));
+        let major = self.version.split('.').next().unwrap_or_default();
+        let folders = [major, self.version.as_str()].map(|version| prefix.join("include").join("c++").join(version).join("bits"));
+        for folder in &folders {
+            let (std, compat) = (folder.join("std.cc"), folder.join("std.compat.cc"));
+            if std.is_file() && compat.is_file() {
+                return Ok(StdSources {
+                    std,
+                    compat,
+                    include_dirs: Vec::new(),
+                });
+            }
+        }
+
+        bail!(
+            "import-std: GCC {} ({}) has no std module sources: neither its libstdc++.modules.json nor {} names them",
+            self.version,
+            slash(&self.cxx),
+            slash(&folders[0].join("std.cc"))
+        )
     }
 
     /// A family for a platform, with CXX's program when it names one; from the cache when it is still valid.
@@ -578,6 +816,8 @@ fn detect_msvc(platform: &Platform) -> Result<Toolchain> {
         visual_studio,
         lld: false,
         sanitizer_runtime_dir: None,
+        module_scanner: None,
+        apple_clang: false,
         msvc_abi: true,
         cache_version: CACHE_VERSION,
     })
@@ -614,7 +854,7 @@ fn detect_clang_cl(platform: &Platform, named: Option<&NamedCompiler>) -> Result
         .with_context(|| missing("archiver", "llvm-lib.exe", "lib.exe"))?;
     let resource_compiler = find_in(&search_path, "rc.exe").or_else(|| existing(llvm_bin.join("llvm-rc.exe")));
 
-    let version = clang_version(&clang_cl, &[]).unwrap_or_else(|| "unknown".into());
+    let (version, _) = clang_version(&clang_cl, &[]).unwrap_or_else(|| ("unknown".into(), false));
 
     let (compile_target_flags, link_target_flags) = if platform.is_cross() {
         (
@@ -644,6 +884,8 @@ fn detect_clang_cl(platform: &Platform, named: Option<&NamedCompiler>) -> Result
         visual_studio,
         lld: llvm_bin.join("lld-link.exe").is_file(),
         sanitizer_runtime_dir,
+        module_scanner: find_module_scanner(&clang_cl),
+        apple_clang: false,
         msvc_abi: true,
         cache_version: CACHE_VERSION,
     })
@@ -696,7 +938,7 @@ fn detect_clang(platform: &Platform, named: Option<&NamedCompiler>) -> Result<To
     let real_bin = std::fs::canonicalize(&clang).ok().and_then(|real| real.parent().map(Path::to_path_buf));
     let lld = platform.os != Os::Macos && (real_bin.is_some_and(|folder| folder.join(exe(lld_name)).is_file()) || util::which(lld_name).is_some());
 
-    let version = clang_version(&clang, &environment).unwrap_or_else(|| "unknown".into());
+    let (version, apple_clang) = clang_version(&clang, &environment).unwrap_or_else(|| ("unknown".into(), false));
 
     // One clang builds for every processor and system it was built with: --target picks
     let target_flags = if platform.is_cross() || msvc_abi != default_msvc_abi {
@@ -733,6 +975,8 @@ fn detect_clang(platform: &Platform, named: Option<&NamedCompiler>) -> Result<To
         visual_studio: None,
         lld,
         sanitizer_runtime_dir,
+        module_scanner: find_module_scanner(&clang),
+        apple_clang,
         msvc_abi,
         cache_version: CACHE_VERSION,
     })
@@ -812,6 +1056,8 @@ fn detect_gcc(platform: &Platform, named: Option<&NamedCompiler>) -> Result<Tool
         visual_studio: None,
         lld: false,
         sanitizer_runtime_dir: None,
+        module_scanner: None,
+        apple_clang: false,
         msvc_abi: false,
         cache_version: CACHE_VERSION,
     })
@@ -1094,12 +1340,72 @@ fn msvc_version(cl: &Path, environment: &[(String, String)]) -> Option<String> {
     pattern.captures(&banner).map(|captures| captures[1].to_string())
 }
 
-fn clang_version(clang: &Path, environment: &[(String, String)]) -> Option<String> {
+/// The std and std.compat sources a standard library's module manifest (libc++'s, libstdc++'s) names, relative to
+/// its folder.
+fn library_manifest_sources(text: &str, folder: &Path) -> Result<StdSources> {
+    let manifest: serde_json::Value = serde_json::from_str(text)?;
+    let modules = manifest["modules"].as_array().context("no `modules` list")?;
+
+    let mut found = (None, None);
+    let mut include_dirs = Vec::new();
+    for module in modules {
+        let Some(source) = module["source-path"].as_str() else { continue };
+        let source = util::normalize(&folder.join(source));
+        match module["logical-name"].as_str() {
+            Some("std") => found.0 = Some(source),
+            Some("std.compat") => found.1 = Some(source),
+            _ => continue,
+        }
+        for include in module["local-arguments"]["system-include-directories"].as_array().into_iter().flatten() {
+            if let Some(include) = include.as_str() {
+                include_dirs.push(util::normalize(&folder.join(include)));
+            }
+        }
+    }
+    include_dirs.dedup();
+
+    match found {
+        (Some(std), Some(compat)) => Ok(StdSources { std, compat, include_dirs }),
+        _ => bail!("it names no std and std.compat modules"),
+    }
+}
+
+/// A clang's version, and whether it is Apple's.
+fn clang_version(clang: &Path, environment: &[(String, String)]) -> Option<(String, bool)> {
     let output = Command::new(clang).arg("--version").envs(environment.iter().cloned()).output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
 
     let pattern = regex::Regex::new(r"version (\d+\.\d+\.\d+)").unwrap();
-    pattern.captures(&text).map(|captures| captures[1].to_string())
+    let version = pattern.captures(&text).map(|captures| captures[1].to_string())?;
+
+    Some((version, text.contains("Apple clang")))
+}
+
+/// clang-scan-deps of a clang's own version: beside it (clang-scan-deps-18 beside clang++-18), beside the program it
+/// links to (Debian's /usr/lib/llvm-18/bin), or Xcode's.
+fn find_module_scanner(clang: &Path) -> Option<PathBuf> {
+    let bin = clang.parent()?;
+    let named = [sibling_program(clang, "clang-scan-deps"), exe("clang-scan-deps")];
+    if let Some(found) = named.iter().map(|name| bin.join(name)).find(|candidate| candidate.is_file()) {
+        return Some(found);
+    }
+
+    let real_bin = std::fs::canonicalize(clang).ok().and_then(|real| real.parent().map(Path::to_path_buf));
+    if let Some(found) = real_bin
+        .map(|folder| folder.join(exe("clang-scan-deps")))
+        .filter(|candidate| candidate.is_file())
+    {
+        return Some(found);
+    }
+
+    // macOS's /usr/bin/clang++ runs Xcode's, whose tools xcrun finds
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let output = Command::new("xcrun").args(["--find", "clang-scan-deps"]).output().ok()?;
+    let found = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+
+    (output.status.success() && found.is_file()).then_some(found)
 }
 
 fn msvc_system_dirs(environment: &[(String, String)]) -> Vec<String> {
@@ -1159,6 +1465,8 @@ impl Toolchain {
             visual_studio: None,
             lld: false,
             sanitizer_runtime_dir: None,
+            module_scanner: None,
+            apple_clang: false,
             msvc_abi,
             cache_version: CACHE_VERSION,
             compiler_mtime: 0,

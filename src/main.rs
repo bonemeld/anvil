@@ -23,6 +23,7 @@ mod located;
 mod lockfile;
 mod lsp;
 mod manifest;
+mod modules;
 mod plan;
 mod platform;
 mod profile;

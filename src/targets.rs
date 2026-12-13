@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-pub const SOURCE_GLOB: &str = "**/*.{c,cc,cpp,cxx,c++,cu}";
+pub const SOURCE_GLOB: &str = "**/*.{c,cc,cpp,cxx,c++,cu,cppm,ixx,ccm,cxxm,c++m,mpp}";
 
 /// The folder of the output folder holding each target's generated files.
 pub const GENERATED_FOLDER: &str = "generated";
@@ -100,6 +100,8 @@ pub struct Target {
     // Code generation settings
     pub std: String,
     pub c_std: String,
+    /// `import-std`: the standard library's modules are built for it (and its dependents).
+    pub import_std: bool,
     pub warnings: Warnings,
     pub werror: bool,
     pub arch: Option<Arch>,
@@ -168,6 +170,8 @@ pub struct ResolvedFileRule {
     pub warnings: Option<Warnings>,
     pub arch: Option<Arch>,
     pub opt: Option<Opt>,
+    /// `module`: whether the files it matches are module units (None: by their extension).
+    pub module: Option<bool>,
 }
 
 /// What a target's paths and placeholders resolve against.
@@ -240,6 +244,7 @@ struct Accumulated {
     cuda_flags: Vec<String>,
     std: Option<String>,
     c_std: Option<String>,
+    import_std: Option<bool>,
     gui: Option<toml::Value>,
     exports: Option<bool>,
     export_header: Option<ExportHeaderSpec>,
@@ -384,6 +389,7 @@ impl Target {
             origins: Origins::default(),
             std: "c++20".into(),
             c_std: "gnu17".into(),
+            import_std: false,
             warnings: Warnings::Default,
             werror: false,
             arch: None,
@@ -638,7 +644,7 @@ impl Target {
             let convention = if dir.join("src").is_dir() {
                 format!("src/{SOURCE_GLOB}")
             } else {
-                "*.{c,cc,cpp,cxx}".to_string()
+                "*.{c,cc,cpp,cxx,cppm,ixx,ccm,cxxm,c++m,mpp}".to_string()
             };
             let claimed: Vec<String> = settings
                 .claimed_sources
@@ -761,6 +767,7 @@ impl Target {
             normalize_standard(settings.std.as_deref().unwrap_or(scope.std), Language::Cxx).at(standard_scope("std", settings.std.is_some()))?;
         self.c_std = normalize_standard(settings.c_std.as_deref().unwrap_or(scope.c_std), Language::C)
             .at(standard_scope("c-std", settings.c_std.is_some()))?;
+        self.import_std = settings.import_std.unwrap_or(false);
         self.warnings = settings
             .warnings
             .as_deref()
@@ -878,6 +885,21 @@ impl Target {
         self.origins = origins;
 
         Ok(())
+    }
+
+    /// Whether a source is a C++20 module unit: by its extension (crate::modules), unless a file rule says.
+    pub fn is_module_unit(&self, source: &Path) -> bool {
+        let mut module_unit = crate::modules::has_module_extension(source);
+        if self.file_rules.is_empty() {
+            return module_unit;
+        }
+
+        let source_text = slash(source);
+        for rule in self.file_rules.iter().filter(|rule| rule.matcher.is_match(&source_text)) {
+            module_unit = rule.module.unwrap_or(module_unit);
+        }
+
+        module_unit
     }
 
     /// The export header's path and macro: `<NAME>_EXPORT` unless the table names one.
@@ -1182,6 +1204,7 @@ impl Accumulated {
         set_if_some(&mut self.arch, &spec.arch);
         set_if_some(&mut self.std, &spec.std);
         set_if_some(&mut self.c_std, &spec.c_std);
+        set_if_some(&mut self.import_std, &spec.import_std);
         set_if_some(&mut self.gui, &spec.gui);
         set_if_some(&mut self.exports, &spec.exports);
         set_if_some(&mut self.export_header, &spec.export_header);
@@ -1279,6 +1302,7 @@ impl Accumulated {
             ("skip-regex", spec.skip_regex.clone()),
             ("unity", spec.unity.as_ref().and_then(located::value_text)),
             ("gui", spec.gui.as_ref().and_then(located::value_text)),
+            ("import-std", spec.import_std.map(|value| value.to_string())),
         ];
         for (key, value) in single {
             origins.note(path, &[key], value.iter());
@@ -1766,6 +1790,7 @@ fn resolve_file_rule(rule: &FileRule, dir: &Path, scope: &PackageScope, target_n
         warnings: rule.warnings.as_deref().map(Warnings::parse).transpose()?,
         arch: rule.arch.as_deref().map(Arch::parse).transpose()?,
         opt: rule.opt.as_ref().map(Opt::parse).transpose()?,
+        module: rule.module,
     }))
 }
 

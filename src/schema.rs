@@ -356,7 +356,7 @@ fn target_table(kind: Table) -> Value {
         (
             "sources",
             texts(
-                "Source globs; `!pattern` excludes (default: src/**/*.{c,cc,cpp,cxx,c++,cu}). In a when block they belong to its \
+                "Source globs; `!pattern` excludes (default: src/**/*.{c,cc,cpp,cxx,c++,cu} and module units, .cppm .ixx .ccm .cxxm .c++m .mpp). In a when block they belong to its \
                  condition: compiled only where it holds.",
             ),
         ),
@@ -393,6 +393,13 @@ fn target_table(kind: Table) -> Value {
         ("cuda-flags", texts("Extra nvcc options for .cu files.")),
         ("std", cxx_standard("C++ standard of this target: c++17, c++20, c++23, c++26.")),
         ("c-std", c_standard("C standard of this target: gnu17 (default), c17 (strict ISO), c11, c23.")),
+        (
+            "import-std",
+            flag(
+                "Build the standard library's modules for this target's flags, so its files can `import std;` and \
+                 `import std.compat;` (std c++20 or later); its dependents get them too.",
+            ),
+        ),
         (
             "gui",
             json!({
@@ -554,6 +561,10 @@ fn file_rule() -> Value {
         ("warnings", choice(WARNINGS, WARNINGS_ALIASES, "off, default, high or all.")),
         ("arch", choice(ARCHES, &[], "Instruction set: avx, avx2, avx512 or native.")),
         ("opt", optimization()),
+        (
+            "module",
+            flag("The files are C++20 module units (interfaces or partitions) whatever their extension (.cxx, .cpp)."),
+        ),
     ];
 
     table("Settings for the source files `match` names.", properties, &["match"])
