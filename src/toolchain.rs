@@ -1043,16 +1043,41 @@ fn exe(name: &str) -> String {
     }
 }
 
-/// An LLVM program: on PATH, in Visual Studio's bundled LLVM, or in the default LLVM install folder.
+/// An LLVM program: on PATH, in Visual Studio's bundled LLVM, or in the default LLVM install folder; the newest LLVM
+/// of those, the first on a tie. An old LLVM on PATH would fail on Visual Studio's newer STL (STL1000).
 fn find_llvm_tool(name: &str, visual_studio: Option<&Path>) -> Option<PathBuf> {
-    if let Some(found) = util::which(name) {
-        return Some(found);
+    let mut candidates = util::which(name).into_iter().collect::<Vec<_>>();
+    candidates.extend(
+        llvm_folders(visual_studio)
+            .into_iter()
+            .map(|folder| folder.join(exe(name)))
+            .filter(|candidate| candidate.is_file()),
+    );
+
+    // a later one replaces the choice only when both versions are known
+    let mut candidates = candidates.into_iter();
+    let mut chosen = candidates.next()?;
+    let mut chosen_version = llvm_major_version(&chosen);
+    for candidate in candidates {
+        let version = llvm_major_version(&candidate);
+        if matches!((version, chosen_version), (Some(newer), Some(older)) if newer > older) {
+            chosen = candidate;
+            chosen_version = version;
+        }
     }
 
-    llvm_folders(visual_studio)
-        .into_iter()
-        .map(|folder| folder.join(exe(name)))
-        .find(|candidate| candidate.is_file())
+    Some(chosen)
+}
+
+/// The major version of the LLVM a program belongs to, from its resource folders (`lib/clang/22`) beside its real folder.
+fn llvm_major_version(program: &Path) -> Option<u32> {
+    let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    let install = real.parent()?.parent()?;
+    std::fs::read_dir(install.join("lib").join("clang"))
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().to_str()?.split('.').next()?.parse::<u32>().ok())
+        .max()
 }
 
 /// An LLVM program Anvil runs itself (clang-format, clang-tidy), found as clang is; else an error naming where it looked.
@@ -1201,5 +1226,19 @@ mod tests {
         );
         assert_eq!(sibling_program(Path::new("/usr/bin/clang++-18"), "clang"), exe("clang-18"));
         assert_eq!(sibling_program(Path::new("C:/LLVM/bin/clang++.exe"), "clang"), exe("clang"));
+    }
+
+    #[test]
+    fn reads_llvm_versions() {
+        let root = std::env::temp_dir().join(format!("anvil-llvm-version-{}", std::process::id()));
+        let program = root.join("bin").join(exe("clang++"));
+        std::fs::create_dir_all(root.join("lib/clang/20")).unwrap();
+        std::fs::create_dir_all(root.join("lib/clang/18.1.8")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(&program, "").unwrap();
+
+        assert_eq!(llvm_major_version(&program), Some(20));
+        assert_eq!(llvm_major_version(&root.join("nowhere").join("bin").join("clang")), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

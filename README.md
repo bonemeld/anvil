@@ -34,6 +34,7 @@ anvil add fmt --to hello # vcpkg port, added to vcpkg.json and [deps]
 | Command | What it does |
 |---|---|
 | `anvil build [targets]` (`b`) | Build everything but tests. `--all` adds tests. |
+| `anvil watch [targets] [--notify <command>]` | Build, then build again whenever a file of the project changes, until Ctrl+C. It takes `build`'s options. See Watching. |
 | `anvil run [target] -- args` (`r`) | Build and run a program. A test target runs as its test does (its `args`, `workdir` and `env`, then the arguments after `--`). |
 | `anvil test [filter] -- args` (`t`) | Build and run tests; arguments after `--` go to the tests whose command starts with `{target:...}`. `--list` names the tests without building (none is not a failure); `--rerun-failed` runs those that failed last time; `--show-output` prints passing tests' output too; `--junit <file>` writes a JUnit report. |
 | `anvil install [targets]` | Build (release, unless `-p` names another profile), then copy programs, libraries and headers into a prefix (`--prefix <dir>`, default `out/install`). See Installing. |
@@ -56,7 +57,7 @@ anvil add fmt --to hello # vcpkg port, added to vcpkg.json and [deps]
 | `anvil schema [--tests] [--install]` | Print the JSON Schema of `anvil.toml` (or `tests.toml`) for editors. See IDEs. |
 | `anvil completions <shell>` | Print a completion script: `bash`, `zsh`, `fish`, `powershell`, `elvish`. |
 
-Build options. `build`, `run`, `test` and `install` take them all; `tidy` all but `--timings`; `targets`, `ide`, `compdb`, `update` and `convert --check` only the first five, which plan:
+Build options. `build`, `watch`, `run`, `test` and `install` take them all; `tidy` all but `--timings`; `targets`, `ide`, `compdb`, `update` and `convert --check` only the first five, which plan:
 
 | Option | Meaning |
 |---|---|
@@ -76,7 +77,7 @@ Every build that runs something, failed and interrupted ones too, writes a Chrom
 
 `CXX` (and `CC`) name the compiler when no toolchain is chosen, or the program of the chosen one when it is of that family. A compiler cache in front (`ccache g++`) is skipped; a `CXX` Anvil cannot use is reported and ignored.
 
-MSVC, clang-cl and clang on Windows use the newest Visual Studio with the C++ tools (vswhere, previews included); run Anvil from a Developer Prompt (`VSINSTALLDIR` set) to use another.
+MSVC, clang-cl and clang on Windows use the newest Visual Studio with the C++ tools (vswhere, previews included); run Anvil from a Developer Prompt (`VSINSTALLDIR` set) to use another. clang and clang-cl are looked for on `PATH`, in that Visual Studio's `VC/Tools/Llvm` and in LLVM's install folder, and the newest LLVM of those is used (the first on a tie), so an old LLVM on `PATH` does not meet a newer Visual Studio's STL, which refuses older clangs. `CXX` names another.
 
 ## Conventions
 
@@ -216,6 +217,7 @@ overlay-triplets = ["triplets"]
 | `needs` | Targets built before this one; nothing of theirs is linked or included (CMake's `add_dependencies`). |
 | `export-header` | Write an export macro header: `"mylib_export.h"` or `{ path = "...", macro = "MYLIB_API" }`. It goes under `{gen}`; a shared build defines `<NAME>_SHARED` for everyone and `<NAME>_BUILDING` for the library. |
 | `exports` | A program that exports symbols for the modules it loads (an import library on Windows, `-rdynamic` on ELF); modules link against it. |
+| `hot-reload` | A shared library a running program reloads (`[target.game.when.debug] hot-reload = true`): each link writes a new numbered file, so a loaded module or a debugger's PDB never blocks the next link. See Hot reload. Only on `kind = "shared"`, in a target's table and its `when` blocks. |
 | `link-depends` | Files whose change relinks the target (a `.def` file, a linker script). |
 | `output-name`, `output-prefix`, `output-suffix`, `output-dir` | The output file's name, prefix (`lib`), extension (`.dll`, `.mod`) and folder. |
 | `version`, `soversion` | A shared library's version (`"1.2.3"`, `"{version}"`) and ABI version (`"1"`, default: `version`). On Linux the file is `libfoo.so.1.2.3`, known as `libfoo.so.1` (its SONAME), with the links `libfoo.so.1` and `libfoo.so`; on macOS `libfoo.1.2.3.dylib`, known as `libfoo.1.dylib`. Built and installed alike; a new version removes the files and links of the old one from the output folder. DLLs and other kinds ignore them. |
@@ -229,7 +231,7 @@ overlay-triplets = ["triplets"]
 | `std`, `c-std` | Per-target language standard. A compiler that knows only a draft name gets it: `c2x` for C23 before gcc 14 and clang 18, `c++2b` for C++23 before clang 17. |
 | `gui` | Windows GUI program: `true` for one entered through `WinMain` (CMake's `WIN32`), `"main"` for one with `main()`. A link that misses `WinMain` says so. |
 | `link-language` | `"c++"` or `"c"`: the compiler driver that links it, as CMake's `LINKER_LANGUAGE` (default: C++ when it or a static library it links compiles C++, generated sources and C files compiled as C++ by a `-xc++`/`/TP` file rule included). Needed for a C program on a prebuilt C++ library in `libs`. On a library: what the binaries linking it count it as. The MSVC ABI ignores it. |
-| `when.<condition>` | A table of the same keys (`kind` too: `when.SHARED_LIBS` with `kind = "shared"`; not in the `when` blocks of `[defaults]` and presets) that applies when the condition holds. |
+| `when.<condition>` | A table of the same keys (`kind` and `hot-reload` too: `when.SHARED_LIBS` with `kind = "shared"`; not in the `when` blocks of `[defaults]` and presets) that applies when the condition holds. |
 | `file` | `[[...file]]` rules: `match`, `if`, `defines`, `flags`, `warnings`, `arch`, `opt`. A `-x <language>` (gcc, clang) or `/TP`/`/TC` (cl) in `flags` compiles the file as that language. |
 | `run`, `pre-build`, `post-build` | Build steps (below). |
 | `args`, `workdir`, `timeout`, `env` | Only for `kind = "test"` (and `[[test]]`). `timeout` is in seconds (default 600). |
@@ -293,6 +295,17 @@ A text entry sets the parameter named after its axis; a table entry sets its key
 - every `[options]` entry, and `true`, `false`
 
 An unknown word is an error, not a silent false, also in a table this build does not use. The words are reserved: a profile or option named `windows` or `msvc`, or an option named like a profile (or `debug`, `release`), is an error, since the condition could not tell them apart.
+
+### Hot reload
+
+A program that reloads a module while it runs (a game engine's game code) cannot have the module's file rewritten under it: Windows refuses to replace a loaded DLL or a PDB a debugger holds, and `dlopen` hands back the module it loaded before for a path it knows. With `hot-reload = true`, usually in `[target.game.when.debug]` so a release build stays a plain shared library, each link of `game` writes a file of its own:
+
+- `game.7.dll` with `game.7.pdb` (link.exe, lld-link, clang on Windows; linked without incremental state, which a new name each time leaves unused), `game.7.dll` with MinGW, `libgame.7.so` (its SONAME) on Linux, `libgame.7.dylib` (known as `@rpath/libgame.7.dylib`) on macOS; the import library keeps its name (`game.lib`, `libgame.dll.a`). The number only grows, past those of the files in the folder.
+- `game.dll.hot` (`libgame.so.hot`, `libgame.dylib.hot`) beside it, the pointer file: one line naming the current file, `game.7.dll`, replaced whole by Anvil after a link that succeeded, so a program never reads half of it.
+
+The program reads the pointer file, loads the file it names (`LoadLibrary`, `dlopen`), and does the same again when the pointer changes (it may poll its time, or `anvil watch --notify` may tell it); it unloads the old module when it no longer needs it. After each link Anvil deletes the versions before the previous one (the binary, its PDB): the previous one stays, so a program that just read the pointer finds its file, and a file still in use (a loaded DLL, a PDB a debugger holds) is left for the next link to try again. A debugger attached to the program finds each version's PDB by the name the DLL holds.
+
+Nothing may link a hot-reload module, since what links it would look for a file that is gone: a target with it in `deps` is an error. Load it at run time and give the program its headers with `header-deps`. Steps and tests cannot name its file either (`{target:game}`, `{target-filename:game}`, `{lib:game}`, ... are errors), but `{target-dir:game}` is its folder. `anvil install` copies the current version under the module's plain name (`game.dll`, `libgame.so`, whose SONAME still names its version, which a module loaded by path does not need), with its PDB, and neither its import library nor a CMake or pkg-config entry: nothing links it. `anvil clean game` deletes every version and the pointer. `anvil targets --json` marks it `"hot": true` and gives the pointer file as its `output`. `version` and `soversion` do not go with it.
 
 ### Placeholders
 
@@ -496,6 +509,18 @@ The libraries the installed ones need come along; tests, and libraries only test
 
 A profile with the debug runtime installs its programs and libraries under `debug/` (`debug/bin`, `debug/lib`), as vcpkg does, so a release and a debug install share one prefix, headers and CMake package. `share/<project>/install_manifest.txt` lists each configuration's files with the target that installed them, and the next install of the same targets removes those no longer installed (a removed target's too). A file that was in the prefix before (another project's, the user's) is overwritten with a warning but never removed. A prefix holding the project or its workspace is an error. With MSVC, a CMake Debug build of a consumer links the debug install and other configurations the release one; when the one it needs is missing, `find_package` fails with a message saying so instead of mixing runtimes, and a multi-configuration generator (Visual Studio) warns and fails to link that configuration, naming the missing files.
 
+## Watching
+
+`anvil watch` builds, then waits for files of the project to change (the project's folder, and those of path dependencies outside it) and builds again, about 150 ms after the last change of a burst (an editor's save is several writes), at most a second after the first. Changes during a build start another build after it. Each build loads the project again, so manifest edits apply; an error in a manifest, or a build that fails, is printed and watching goes on. It takes `build`'s targets and options (`-p`, `-r`, `--toolchain`, `--target`, `-o`, `-j`, `-k`, `--all`, ...). Ctrl+C stops it, with exit code 130.
+
+A build names the first file that changed (`Changed src/game.cpp and 2 more`) before its own output; one with nothing to do prints nothing. The output folders, `.git` and `.anvil` folders, the files Anvil writes beside the sources (the root's `compile_commands.json`, the IDE files of `anvil ide`) and editors' temporary and backup files (`*~`, `.#*`, `*.swp`, `*.swx`, `4913`, `*.tmp`, `*___jb_*___`) are not changes.
+
+`--notify <command>` runs a command line through the shell (`cmd /c`, `sh -c`) after each build that made something and succeeded, with `ANVIL_PROFILE` set to the profile and `ANVIL_CHANGED` to the programs and shared libraries it linked, one path per line (a hot-reload module's new numbered file). Watching waits for it, its output shown; it should be quick (touch a file, send a message to the running program), not a program that keeps running. Its failure is a warning.
+
+```sh
+anvil watch game --notify "curl -s localhost:7000/reload"
+```
+
 ## Compiler cache
 
 `[project] launcher = "sccache"` (or `"ccache"`, or a path) runs every C and C++ compile through a compiler cache. The `ANVIL_LAUNCHER` environment variable overrides it, for one machine or CI; set empty, it turns the cache off. A launcher that is not there is an error, not a quietly slow build; only commands that compile look for it (`targets`, `compdb`, `tidy` work without). A compile whose command line passes 30,000 characters runs without it on Windows (`-v` says so), as do cl's precompiled header compiles with sccache. ccache before 4.10 caches nothing for cl: Anvil warns. It is not part of the command line: turning it on or off rebuilds nothing, and `compile_commands.json` leaves it out.
@@ -506,7 +531,7 @@ A profile with the debug runtime installs its programs and libraries under `debu
 
 `anvil tidy` runs clang-tidy (as the project's `.clang-tidy` says) over the targets' sources with the profile's compile commands, for cl and GNU toolchains alike, a precompiled header replaced by its header; the build steps the sources need (generated headers) run first. A warning in a header shows once; headers are checked too (`--header-filter=.*`) unless the `.clang-tidy` sets `HeaderFilterRegex`. `--fix` applies the fixes. It exits with 1 when it reports anything.
 
-Both find their tool on `PATH`, in Visual Studio's `VC/Tools/Llvm`, or in LLVM's install folder.
+Both find their tool as clang is found: the newest LLVM on `PATH`, in Visual Studio's `VC/Tools/Llvm` or in LLVM's install folder.
 
 ## IDEs
 
@@ -551,7 +576,7 @@ Nothing goes stale: every build refreshes the files `anvil ide` set up (recorded
 | `toolchain` | `family` (`msvc`, `clang-cl`, `clang`, `gcc`), `version`, `abi` (`msvc` or `gnu`), `platform` (`x64-windows`, `arm64-linux`, ...), `debugger` (`msvc`, `gdb`, `lldb`) and `debugger_path` (null when not found, and for `msvc`). |
 | `out_dir`, `compile_commands` | The profile's output folder; `out/compile_commands.json`. |
 | `default_run` | The program `anvil run` starts when none is named, or null. |
-| `targets` | The project's targets (workspace members' too): `name`, `package`, `qualified` (`pkg/name` outside the root package), `kind`, `default`, `runnable` (a program this machine can start), `output` (its file, or null), `workdir`, `args` and `env` (as `anvil run` starts it; null, `[]` and `{}` for libraries), `dir`, `gui`. |
+| `targets` | The project's targets (workspace members' too): `name`, `package`, `qualified` (`pkg/name` outside the root package), `kind`, `default`, `runnable` (a program this machine can start), `output` (its file, or null; a hot-reload module's pointer file), `hot` (a hot-reload module: see Hot reload), `workdir`, `args` and `env` (as `anvil run` starts it; null, `[]` and `{}` for libraries), `dir`, `gui`. |
 | `tests` | Every test: `name`, `program` (the target its command starts with, or null), `command` (`{target:X}` replaced by X's file), `workdir`, `env`. |
 
 ### VS Code
